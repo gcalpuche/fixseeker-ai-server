@@ -96,6 +96,18 @@ function remainingFor(plan, used, kind) {
 const app = express();
 app.use(express.json({ limit: '10mb' }));
 
+// CORS: the Fixseeker app calls this server from browsers (web app, and the
+// Capacitor app's webview), so browsers send an OPTIONS preflight first.
+// Answer it and allow cross-origin requests; without this the browser blocks
+// every call even though the server itself works fine.
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
+
 function badRequest(res, message) {
   return res.status(400).json({ error: 'bad_request', message });
 }
