@@ -100,6 +100,14 @@ function badRequest(res, message) {
   return res.status(400).json({ error: 'bad_request', message });
 }
 
+// The AI sometimes writes an invented number next to "(not on file)", e.g.
+// "34 lb-ft (not on file)". Strip just the number so only "not on file" remains.
+function scrubNotOnFile(text) {
+  return String(text)
+    .replace(/\d+(?:\.\d+)?\s*(?:lb-ft|ft-lb|ft\.?\s*lbs?|in-lb|Nm|N·m)\s*\(not on file\)/gi, 'not on file')
+    .replace(/\d+(?:\.\d+)?\s*\(not on file\)/gi, 'not on file');
+}
+
 function requireUserAndPlan(req, res) {
   const body = req.body || {};
   const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
@@ -241,8 +249,10 @@ app.post('/api/step-by-step', async (req, res) => {
     '2. List the exact tools for this job on this vehicle, with socket and wrench',
     '   sizes where they apply. Never list generic tools.',
     '3. Give torque values ONLY when you are confident they are correct for this',
-    '   exact vehicle. If a torque or spec cannot be verified, write "not on file"',
-    '   for it. Never guess or invent a torque, bolt size, or spec.',
+    '   exact vehicle. If a torque or spec cannot be verified, write ONLY the words',
+    '   "not on file" and no number at all. Never write a torque value with "not on',
+    '   file" next to it, and never write a number followed by "(not on file)".',
+    '   Never guess or invent a torque, bolt size, or spec.',
     '4. Note safety warnings that matter for this job (battery, hot parts, fuel,',
     '   lifting the vehicle) briefly.',
     '',
@@ -255,9 +265,9 @@ app.post('/api/step-by-step', async (req, res) => {
       [{ role: 'user', content: prompt }],
       TEXT_MODEL
     );
-    const steps = Array.isArray(result.steps) ? result.steps.map(String) : [];
-    const tools = Array.isArray(result.tools) ? result.tools.map(String) : [];
-    const notes = typeof result.notes === 'string' ? result.notes : '';
+    const steps = Array.isArray(result.steps) ? result.steps.map(String).map(scrubNotOnFile) : [];
+    const tools = Array.isArray(result.tools) ? result.tools.map(String).map(scrubNotOnFile) : [];
+    const notes = typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '';
     if (!steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
     increment(userId, 'steps'); // count only successful calls
     res.json({ steps, tools, notes });
