@@ -1,0 +1,14 @@
+# Render deploy for the Fixseeker AI server (free tier).
+# In the Render dashboard, create a Web Service from the repo that holds this
+# file, then set OPENAI_API_KEY in the dashboard under Environment — the key
+# is never written in this file or in the code.
+services:
+  - type: web
+    name: fixseeker-ai-server
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    envVars:
+      - key: OPENAI_API_KEY
+        sync: false

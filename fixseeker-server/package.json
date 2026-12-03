@@ -1,0 +1,1 @@
+{"dependencies":{"express":"^4.21.2"},"description":"Small AI server for Fixseeker: live step-by-step repair guides and photo identification, powered by OpenAI, with per-user monthly usage caps.","engines":{"node":">=20"},"main":"server.js","name":"fixseeker-ai-server","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
