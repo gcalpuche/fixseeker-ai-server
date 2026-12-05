@@ -222,6 +222,11 @@ async function searchResearch(query) {
     'and the safety points. Only include facts the sources state — do not invent',
     'torque values, specs, or steps. Prefer repair guides, forums with mechanic',
     'answers, and manufacturer-style documentation for the exact vehicle and job.',
+    'If the question asks how to test or diagnose something, identify the standard',
+    'test method the top sources teach for that exact fault — including whether the',
+    'circuit or component must be powered or under load during the test — and the',
+    'numeric readings that separate a good result from a bad one, exactly as the',
+    'sources state them.',
   ].join('\n');
   let lastErr = null;
   for (const toolType of ['web_search', 'web_search_preview']) {
@@ -620,6 +625,11 @@ app.post('/api/step-by-step', async (req, res) => {
     '   Never guess or invent a torque, bolt size, or spec.',
     '4. Note safety warnings that matter for this job (battery, hot parts, fuel,',
     '   lifting the vehicle) briefly.',
+    '5. If this is a test or diagnosis procedure, use the test method the sources',
+    '   teach for the fault — including testing with the circuit powered or under',
+    '   load when the sources call for it — and state the readings that separate a',
+    '   good result from a bad one, as the sources give them. Do not swap in a',
+    '   simpler check that cannot detect the fault being tested for.',
     '',
     'Reply as JSON only, with exactly these keys:',
     '{ "steps": ["1. ...", "2. ..."], "tools": ["...", "..."], "notes": "short notes, including any torque marked not on file" }',
