@@ -241,7 +241,7 @@ async function searchResearch(query) {
     signal: AbortSignal.timeout(60000),
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error((data.error && data.error.message) || 'Search research failed.');
+  if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + ((data.error && data.error.message) || 'Search research failed.'));
   const msg = data.choices && data.choices[0] && data.choices[0].message;
   const text = msg ? String(msg.content || '').trim() : '';
   if (!text) return null;
@@ -369,13 +369,24 @@ function isRelevant(result, terms) {
 // lookup produced nothing usable. Never throws: grounding must not break
 // the guide when the web is slow or blocked. Every source must pass the
 // relevance gate — an off-topic source makes the guide worse, not better.
+// Diagnostic for the most recent grounding attempt, echoed in the
+// step-by-step response so failures can be read from the API itself
+// instead of the host's log viewer.
+let lastGroundingDebug = 'not run yet';
+
 async function fetchGrounding(vehicle, job) {
   const query = (vehicle ? vehicle + ' ' : '') + job;
+  let debug = '';
   // Primary: the web-search model researches the question itself.
   try {
     const research = await searchResearch(query);
-    if (research) return research;
+    if (research) {
+      lastGroundingDebug = 'websearch ok (' + research.urls.length + ' urls)';
+      return research;
+    }
+    debug = 'websearch: empty';
   } catch (err) {
+    debug = 'websearch failed: ' + String((err && err.message) || err).slice(0, 220);
     console.warn('Web-search grounding failed, trying scraping:', err.message);
   }
   // Fallback: scrape search results and read the top pages.
@@ -392,7 +403,7 @@ async function fetchGrounding(vehicle, job) {
       }
     }
     results = results.slice(0, 6);
-    if (!results.length) return null;
+    if (!results.length) { lastGroundingDebug = debug + ' | scrape: 0 relevant results'; return null; }
     // Fetch the top two readable pages (videos have no readable text).
     const readable = results.filter(r => !/youtube\.com|youtu\.be/.test(r.url)).slice(0, 2);
     const pages = await Promise.all(readable.map(async r => {
@@ -410,9 +421,11 @@ async function fetchGrounding(vehicle, job) {
       lines.push('', 'Page text from ' + p.url + ':', p.text);
     });
     console.log('Grounding: ' + results.length + ' results, ' + pages.filter(Boolean).length + ' pages for "' + query + '"');
+    lastGroundingDebug = debug + ' | scrape ok (' + results.length + ' results)';
     return { text: lines.join('\n'), urls: results.map(r => r.url) };
   } catch (err) {
     console.warn('Grounding failed, writing ungrounded:', err.message);
+    lastGroundingDebug = debug + ' | scrape failed: ' + String((err && err.message) || err).slice(0, 160);
     return null;
   }
 }
@@ -526,7 +539,7 @@ app.post('/api/step-by-step', async (req, res) => {
     const notes = typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '';
     if (!steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
     increment(userId, 'steps'); // count only successful calls
-    res.json({ steps, tools, notes, sources: grounding ? grounding.urls : [] });
+    res.json({ steps, tools, notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug });
   } catch (err) {
     handleAiError(res, err);
   }
