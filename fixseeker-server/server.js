@@ -476,6 +476,86 @@ app.get('/api/usage', (req, res) => {
   });
 });
 
+// ------------------------------------------------------------ web search ----
+// The app's result list (videos + pages) is only as good as the index
+// behind it: the phone-side stand-ins (DuckDuckGo / YouTube mirrors) rank
+// far below Google — Gian's bar, 2026-12-05: the app "will fail if it is
+// not as good as Google." So result search runs through a SERP API from
+// here: the service fetches Google's own results page live and returns
+// it as data. First choice was Google's own Custom Search JSON API, but
+// Google closed it to new customers (verified on Google's docs
+// 2026-12-05; the service ends entirely Jan 1, 2027), so the provider is
+// Serper (google.serper.dev): 2,500 free queries on signup, then
+// $1 per 1,000. Needs one env var: SERPER_API_KEY. Until it's set, this
+// endpoint answers 503 search_not_configured and the app silently uses
+// its built-in search — safe to deploy ahead of the key.
+const SERPER_API_KEY = process.env.SERPER_API_KEY || '';
+const searchCache = new Map(); // "type|query" -> { at, results }
+
+async function serperSearch(query, type) {
+  const cacheKey = type + '|' + query;
+  const hit = searchCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.results;
+  const endpoint = type === 'video'
+    ? 'https://google.serper.dev/videos'
+    : 'https://google.serper.dev/search';
+  let resp;
+  let data;
+  try {
+    resp = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'X-API-KEY': SERPER_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ q: query, num: 10 }),
+      signal: AbortSignal.timeout(10000),
+    });
+    data = await resp.json().catch(() => ({}));
+  } catch (e) {
+    // Timeout or network failure reaching the provider — report it
+    // cleanly instead of leaking a raw abort error to the app.
+    throw Object.assign(new Error('Search provider did not answer in time.'), { status: 502, code: 'search_error' });
+  }
+  if (!resp.ok) {
+    const msg = (data && (data.message || data.error)) || 'Search provider failed.';
+    const quota = resp.status === 429 || /credit|quota|balance/i.test(String(msg));
+    throw Object.assign(new Error(String(msg)), { status: quota ? 429 : 502, code: quota ? 'search_quota' : 'search_error' });
+  }
+  const items = type === 'video'
+    ? (Array.isArray(data.videos) ? data.videos : [])
+    : (Array.isArray(data.organic) ? data.organic : []);
+  let results = items
+    .map(it => {
+      const url = String(it.link || '');
+      let source = '';
+      try { source = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { /* keep '' */ }
+      return { title: String(it.title || ''), url, snippet: String(it.snippet || ''), source };
+    })
+    .filter(r => /^https?:\/\//.test(r.url) && !GROUNDING_BANNED.some(d => r.url.includes(d)));
+  if (type === 'video') {
+    // Only real YouTube watch pages — a channel or playlist is not a fix.
+    results = results.filter(r => /youtube\.com\/watch/.test(r.url) || /youtu\.be\//.test(r.url));
+  }
+  searchCache.set(cacheKey, { at: Date.now(), results });
+  return results;
+}
+
+// Google-ranked results for the app's result list. Not counted against
+// plan AI caps — general searches are free in the pricing tiers.
+app.post('/api/search', async (req, res) => {
+  if (!SERPER_API_KEY) {
+    return res.status(503).json({ error: 'search_not_configured', message: 'Search is not set up on the server yet.' });
+  }
+  const body = req.body || {};
+  const query = typeof body.query === 'string' ? body.query.trim() : '';
+  const type = body.type === 'video' ? 'video' : 'web';
+  if (!query || query.length > 300) return badRequest(res, 'query is required (max 300 chars).');
+  try {
+    const results = await serperSearch(query, type);
+    res.json({ query, type, results });
+  } catch (err) {
+    handleAiError(res, err);
+  }
+});
+
 // Live step-by-step guide for one vehicle and one job.
 app.post('/api/step-by-step', async (req, res) => {
   const parsed = requireUserAndPlan(req, res);
