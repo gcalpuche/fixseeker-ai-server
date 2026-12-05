@@ -203,62 +203,78 @@ function handleAiError(res, err) {
 // question and hand the model the top sources to write from. Sources Gian
 // has banned from the app never ground a guide either.
 //
-// Primary path: OpenAI's own web-search model does the research — scraping
+// Primary path: OpenAI's own web search does the research — scraping
 // search engines from a datacenter IP proved unreliable (bot walls and
 // off-topic results, e.g. dictionary pages for the word "use", 2026-12-04).
-// The scraping path below stays as a fallback if the research call fails.
-const SEARCH_MODEL = 'gpt-4o-search-preview';
+// The first attempt used the gpt-4o-search-preview chat model, which OpenAI
+// has since deprecated (live check 2026-12-04: HTTP 404 "model deprecated"),
+// so the research runs through the Responses API with the web_search tool
+// on the regular guide model. The scraping path below stays as a fallback.
+const RESPONSES_URL = 'https://api.openai.com/v1/responses';
 
 async function searchResearch(query) {
   if (!OPENAI_API_KEY) return null;
-  const resp = await fetch(OPENAI_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: 'Bearer ' + OPENAI_API_KEY,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: SEARCH_MODEL,
-      messages: [
-        {
-          role: 'system',
-          content: 'You research automotive repair questions with web search and report only what the sources state.',
+  const researchAsk = [
+    'Research this exact automotive repair question using web search: ' + query + '.',
+    'Summarize the concrete procedure from the top sources: the exact steps in order,',
+    'the tools needed with sizes where the sources give them, specifications and',
+    'expected readings with their values and units where the sources state them,',
+    'and the safety points. Only include facts the sources state — do not invent',
+    'torque values, specs, or steps. Prefer repair guides, forums with mechanic',
+    'answers, and manufacturer-style documentation for the exact vehicle and job.',
+  ].join('\n');
+  let lastErr = null;
+  for (const toolType of ['web_search', 'web_search_preview']) {
+    try {
+      const resp = await fetch(RESPONSES_URL, {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + OPENAI_API_KEY,
+          'Content-Type': 'application/json',
         },
-        {
-          role: 'user',
-          content: [
-            'Research this exact automotive repair question using web search: ' + query + '.',
-            'Summarize the concrete procedure from the top sources: the exact steps in order,',
-            'the tools needed with sizes where the sources give them, specifications and',
-            'expected readings with their values and units where the sources state them,',
-            'and the safety points. Only include facts the sources state — do not invent',
-            'torque values, specs, or steps. Prefer repair guides, forums with mechanic',
-            'answers, and manufacturer-style documentation for the exact vehicle and job.',
-          ].join('\n'),
-        },
-      ],
-    }),
-    signal: AbortSignal.timeout(60000),
-  });
-  const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + ((data.error && data.error.message) || 'Search research failed.'));
-  const msg = data.choices && data.choices[0] && data.choices[0].message;
-  const text = msg ? String(msg.content || '').trim() : '';
-  if (!text) return null;
-  const urls = [];
-  const seen = new Set();
-  const pushUrl = u => {
-    if (typeof u === 'string' && /^https?:\/\//.test(u) && !seen.has(u)
-      && !GROUNDING_BANNED.some(d => u.includes(d))) { seen.add(u); urls.push(u); }
-  };
-  if (msg && Array.isArray(msg.annotations)) {
-    for (const a of msg.annotations) {
-      if (a && a.url_citation && a.url_citation.url) pushUrl(a.url_citation.url);
+        body: JSON.stringify({
+          model: TEXT_MODEL,
+          tools: [{ type: toolType }],
+          instructions: 'You research automotive repair questions with web search and report only what the sources state.',
+          input: researchAsk,
+        }),
+        signal: AbortSignal.timeout(90000),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error('HTTP ' + resp.status + ': ' + ((data.error && data.error.message) || 'Search research failed.'));
+      let text = '';
+      const urls = [];
+      const seen = new Set();
+      const pushUrl = u => {
+        if (typeof u === 'string' && /^https?:\/\//.test(u) && !seen.has(u)
+          && !GROUNDING_BANNED.some(d => u.includes(d))) { seen.add(u); urls.push(u); }
+      };
+      for (const item of (Array.isArray(data.output) ? data.output : [])) {
+        if (item && item.type === 'message' && Array.isArray(item.content)) {
+          for (const c of item.content) {
+            if (c && c.type === 'output_text') {
+              text += (text ? '\n' : '') + String(c.text || '');
+              for (const a of (Array.isArray(c.annotations) ? c.annotations : [])) {
+                if (a && a.url) pushUrl(a.url);
+              }
+            }
+          }
+        }
+      }
+      if (!text && typeof data.output_text === 'string') text = data.output_text;
+      text = text.trim();
+      if (!text) return null;
+      for (const m of text.matchAll(/https?:\/\/[^\s)\]]+/g)) pushUrl(m[0]);
+      console.log('Grounding (web search): ' + urls.length + ' sources for "' + query + '"');
+      return { text, urls: urls.slice(0, 6) };
+    } catch (err) {
+      lastErr = err;
+      // Only the alternate tool name is worth a retry; anything else
+      // (auth, quota) will fail the same way twice.
+      if (!/tool|web_search/i.test(String((err && err.message) || err))) break;
     }
   }
-  for (const m of text.matchAll(/https?:\/\/[^\s)\]]+/g)) pushUrl(m[0]);
-  console.log('Grounding (web search): ' + urls.length + ' sources for "' + query + '"');
-  return { text, urls: urls.slice(0, 6) };
+  throw lastErr || new Error('Search research failed.');
 }
 const GROUNDING_BANNED = ['ifixit.com', 'cartalk.com', 'reddit.com'];
 const GROUNDING_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
