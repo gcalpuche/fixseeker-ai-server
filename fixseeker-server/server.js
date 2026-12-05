@@ -289,13 +289,43 @@ async function webResults(query, limit) {
   }
 }
 
+// Core subject words of a question, for the relevance gate: question and
+// filler words removed, what remains is what a source must actually be
+// about (fuel, pressure, gauge — not the dictionary entry for "use").
+const GROUNDING_STOPWORDS = new Set(('how to use using used do does did i you the a an on my me what is are can should when ' +
+  'test testing procedure steps step guide vehicle car truck engine and or of for with without your it its this that from into about works work').split(' '));
+
+function coreTerms(text) {
+  return [...new Set(String(text).toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/)
+    .filter(w => w.length > 2 && !GROUNDING_STOPWORDS.has(w)))];
+}
+
+function isRelevant(result, terms) {
+  if (!terms.length) return true;
+  const hay = (result.title + ' ' + result.snippet).toLowerCase();
+  const hits = terms.filter(t => hay.includes(t)).length;
+  return hits >= Math.min(2, terms.length) || hits === terms.length;
+}
+
 // Returns { text, urls } — prompt-ready source material, or null when the
 // lookup produced nothing usable. Never throws: grounding must not break
-// the guide when the web is slow or blocked.
+// the guide when the web is slow or blocked. Every source must pass the
+// relevance gate — an off-topic source makes the guide worse, not better.
 async function fetchGrounding(vehicle, job) {
   try {
     const query = (vehicle ? vehicle + ' ' : '') + job;
-    const results = await webResults(query, 6);
+    const terms = coreTerms((vehicle ? '' : '') + ' ' + job);
+    let results = (await webResults(query, 8)).filter(r => isRelevant(r, terms));
+    if (results.length < 2) {
+      // Retry with just the subject words — search engines sometimes take
+      // "How to use…" literally and answer a different question entirely.
+      const simple = terms.join(' ') + ' how to';
+      if (simple.trim() && simple !== query) {
+        const retry = (await webResults(simple, 8)).filter(r => isRelevant(r, terms));
+        if (retry.length > results.length) results = retry;
+      }
+    }
+    results = results.slice(0, 6);
     if (!results.length) return null;
     // Fetch the top two readable pages (videos have no readable text).
     const readable = results.filter(r => !/youtube\.com|youtu\.be/.test(r.url)).slice(0, 2);
@@ -366,8 +396,10 @@ app.post('/api/step-by-step', async (req, res) => {
 
   // Vehicle is optional: a test-procedure question may arrive with no vehicle
   // picked, and the app no longer invents one. The job is always required;
-  // a year, when given, must be sane.
-  const jobErr = requireString(job, 'job', 300);
+  // a year, when given, must be sane. The job limit is generous on purpose:
+  // the app frames test lookups with extra instruction text, and a tight
+  // limit rejected real lookups as "job is too long" (2026-12-04).
+  const jobErr = requireString(job, 'job', 1200);
   if (jobErr) return badRequest(res, jobErr);
   if (year) {
     const yearNum = Number(year);
