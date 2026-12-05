@@ -202,6 +202,64 @@ function handleAiError(res, err) {
 // Before writing a guide, look up real web results for the exact vehicle +
 // question and hand the model the top sources to write from. Sources Gian
 // has banned from the app never ground a guide either.
+//
+// Primary path: OpenAI's own web-search model does the research — scraping
+// search engines from a datacenter IP proved unreliable (bot walls and
+// off-topic results, e.g. dictionary pages for the word "use", 2026-12-04).
+// The scraping path below stays as a fallback if the research call fails.
+const SEARCH_MODEL = 'gpt-4o-search-preview';
+
+async function searchResearch(query) {
+  if (!OPENAI_API_KEY) return null;
+  const resp = await fetch(OPENAI_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: 'Bearer ' + OPENAI_API_KEY,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: SEARCH_MODEL,
+      messages: [
+        {
+          role: 'system',
+          content: 'You research automotive repair questions with web search and report only what the sources state.',
+        },
+        {
+          role: 'user',
+          content: [
+            'Research this exact automotive repair question using web search: ' + query + '.',
+            'Summarize the concrete procedure from the top sources: the exact steps in order,',
+            'the tools needed with sizes where the sources give them, specifications and',
+            'expected readings with their values and units where the sources state them,',
+            'and the safety points. Only include facts the sources state — do not invent',
+            'torque values, specs, or steps. Prefer repair guides, forums with mechanic',
+            'answers, and manufacturer-style documentation for the exact vehicle and job.',
+          ].join('\n'),
+        },
+      ],
+    }),
+    signal: AbortSignal.timeout(60000),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error((data.error && data.error.message) || 'Search research failed.');
+  const msg = data.choices && data.choices[0] && data.choices[0].message;
+  const text = msg ? String(msg.content || '').trim() : '';
+  if (!text) return null;
+  const urls = [];
+  const seen = new Set();
+  const pushUrl = u => {
+    if (typeof u === 'string' && /^https?:\/\//.test(u) && !seen.has(u)
+      && !GROUNDING_BANNED.some(d => u.includes(d))) { seen.add(u); urls.push(u); }
+  };
+  if (msg && Array.isArray(msg.annotations)) {
+    for (const a of msg.annotations) {
+      if (a && a.url_citation && a.url_citation.url) pushUrl(a.url_citation.url);
+    }
+  }
+  for (const m of text.matchAll(/https?:\/\/[^\s)\]]+/g)) pushUrl(m[0]);
+  console.log('Grounding (web search): ' + urls.length + ' sources for "' + query + '"');
+  return { text, urls: urls.slice(0, 6) };
+}
 const GROUNDING_BANNED = ['ifixit.com', 'cartalk.com', 'reddit.com'];
 const GROUNDING_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
 
@@ -312,8 +370,16 @@ function isRelevant(result, terms) {
 // the guide when the web is slow or blocked. Every source must pass the
 // relevance gate — an off-topic source makes the guide worse, not better.
 async function fetchGrounding(vehicle, job) {
+  const query = (vehicle ? vehicle + ' ' : '') + job;
+  // Primary: the web-search model researches the question itself.
   try {
-    const query = (vehicle ? vehicle + ' ' : '') + job;
+    const research = await searchResearch(query);
+    if (research) return research;
+  } catch (err) {
+    console.warn('Web-search grounding failed, trying scraping:', err.message);
+  }
+  // Fallback: scrape search results and read the top pages.
+  try {
     const terms = coreTerms((vehicle ? '' : '') + ' ' + job);
     let results = (await webResults(query, 8)).filter(r => isRelevant(r, terms));
     if (results.length < 2) {
