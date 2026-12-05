@@ -3,8 +3,12 @@
 A small server that powers the live AI features in the Fixseeker app:
 
 - **Step-by-step guides** — a real step-by-step for the exact vehicle and
-  job, with exact tools and socket sizes, from OpenAI (`gpt-4o-mini`,
-  about 1 cent per guide).
+  job, with exact tools and socket sizes, from OpenAI (`gpt-4o`, upgraded
+  from `gpt-4o-mini` on 2026-12-04, roughly 2 cents per guide). Guides are
+  **grounded**: the server first looks up real web results for the exact
+  vehicle + question (Bing, DuckDuckGo fallback; iFixit/Car Talk/Reddit
+  excluded) and the model writes from the top sources. If the lookup fails,
+  the guide is written ungrounded rather than failing.
 - **Photo identification** — identify a car part from a photo, from OpenAI
   vision (`gpt-4o`).
 
@@ -31,10 +35,10 @@ the server still starts, but the AI endpoints answer 503 until it is set.
 
 | Plan | Step-by-step / month | Photo IDs / month |
 | --- | --- | --- |
-| Free | 5 | 2 |
-| $2.99 | unlimited | 10 |
-| $6.99 | unlimited | 25 |
-| $14.99 | unlimited | 50 |
+| Free | 2 | 2 |
+| $2.99 | 10 | 10 |
+| $6.99 | 20 | 25 |
+| $9.99 | 30 | 50 |
 
 - Counts are per user, per calendar month.
 - Only a **successful** AI call counts. A failed call (bad input, OpenAI
@@ -50,7 +54,7 @@ the server still starts, but the AI endpoints answer 503 until it is set.
 ## What the app must send
 
 The app sends `userId` and `plan` with each request. `plan` is one of
-`free`, `2.99`, `6.99`, `14.99` — the plan shown on the app's Settings page.
+`free`, `2.99`, `6.99`, `9.99` — the plan shown on the app's Settings page.
 
 **Trust limitation (first version):** the app tells the server which plan
 the user is on, and the server believes it. There is no sign-in yet, so a

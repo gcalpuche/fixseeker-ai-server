@@ -3,14 +3,21 @@
 // The OpenAI key is read ONLY from the OPENAI_API_KEY environment variable
 // at runtime. It never appears in code, config, docs, or tests.
 //
-// Usage caps (from docs/pricing-options.md, Gian's tier plan):
-//   free   — 5 step-by-step/month, 2 photo IDs/month
-//   2.99   — unlimited step-by-step, 10 photo IDs/month
-//   6.99   — unlimited step-by-step, 25 photo IDs/month
-//   14.99  — unlimited step-by-step, 50 photo IDs/month
+// Usage caps (from docs/pricing-options.md, Gian's tier plan; changed 2026-12-03):
+//   free   — 2 step-by-step/month, 2 photo IDs/month
+//   2.99   — 10 step-by-step/month, 10 photo IDs/month
+//   6.99   — 20 step-by-step/month, 25 photo IDs/month
+//   9.99   — 30 step-by-step/month, 50 photo IDs/month
+// Test-procedure lookups share the same monthly numbers as step-by-step.
 // Counts are per user per calendar month, kept in usage.json next to this
 // file. Only successful AI calls are counted. Over-cap requests get HTTP 429
 // and OpenAI is never called for them.
+//
+// Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
+// (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
+// real web results for the exact vehicle + question and feeds the top
+// sources to the model, which writes from them. Grounding is best-effort:
+// if the lookup fails, the guide is written ungrounded rather than failing.
 
 'use strict';
 
@@ -21,7 +28,7 @@ const path = require('path');
 const PORT = process.env.PORT || 3000;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const OPENAI_URL = 'https://api.openai.com/v1/chat/completions';
-const TEXT_MODEL = 'gpt-4o-mini'; // cheap, ~1 cent per guide
+const TEXT_MODEL = 'gpt-4o'; // written guides — full model for specific, grounded procedures (upgraded from gpt-4o-mini 2026-12-04)
 const VISION_MODEL = 'gpt-4o'; // photo identification
 const USAGE_FILE = path.join(__dirname, 'usage.json');
 const MAX_IMAGE_CHARS = 7000000; // ~5 MB of image data as base64
@@ -33,10 +40,10 @@ if (!OPENAI_API_KEY) {
 // ---------------------------------------------------------------- plans ----
 
 const PLANS = {
-  free: { steps: 5, photos: 2 },
-  '2.99': { steps: Infinity, photos: 10 },
-  '6.99': { steps: Infinity, photos: 25 },
-  '14.99': { steps: Infinity, photos: 50 },
+  free: { steps: 2, photos: 2 },
+  '2.99': { steps: 10, photos: 10 },
+  '6.99': { steps: 20, photos: 25 },
+  '9.99': { steps: 30, photos: 50 },
 };
 
 // ------------------------------------------------------------ usage store ----
@@ -126,7 +133,7 @@ function requireUserAndPlan(req, res) {
   const plan = typeof body.plan === 'string' ? body.plan.trim() : '';
   if (!userId || userId.length > 200) return { error: badRequest(res, 'userId is required.') };
   if (!Object.prototype.hasOwnProperty.call(PLANS, plan)) {
-    return { error: badRequest(res, 'plan must be one of: free, 2.99, 6.99, 14.99.') };
+    return { error: badRequest(res, 'plan must be one of: free, 2.99, 6.99, 9.99.') };
   }
   return { userId, plan };
 }
@@ -191,6 +198,129 @@ function handleAiError(res, err) {
   return res.status(status).json({ error: err.code || 'server_error', message: err.message });
 }
 
+// ------------------------------------------------------------- grounding ----
+// Before writing a guide, look up real web results for the exact vehicle +
+// question and hand the model the top sources to write from. Sources Gian
+// has banned from the app never ground a guide either.
+const GROUNDING_BANNED = ['ifixit.com', 'cartalk.com', 'reddit.com'];
+const GROUNDING_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+
+function decodeEntities(s) {
+  return String(s)
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ');
+}
+
+function stripTags(html) {
+  return decodeEntities(String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ').trim();
+}
+
+async function fetchText(url, timeoutMs) {
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': GROUNDING_UA },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  // 202 is DuckDuckGo's bot-challenge page, not results — treat as failure.
+  if (!resp.ok || resp.status !== 200) throw new Error('HTTP ' + resp.status);
+  return resp.text();
+}
+
+function usableResult(url, title, snippet) {
+  if (!/^https?:\/\//.test(url)) return null;
+  if (GROUNDING_BANNED.some(d => url.includes(d))) return null;
+  return { url, title: stripTags(title || ''), snippet: stripTags(snippet || '') };
+}
+
+// Bing's results page: split into result blocks, pull link/title/snippet
+// from each. Bing wraps links in a redirect whose `u` parameter carries
+// the real URL (base64url, "a1"-prefixed) — decode it when present.
+async function bingResults(query, limit) {
+  const html = await fetchText('https://www.bing.com/search?q=' + encodeURIComponent(query), 5000);
+  const out = [];
+  for (const block of html.split('<li class="b_algo"').slice(1)) {
+    if (out.length >= limit) break;
+    const link = /<h2>\s*<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/.exec(block);
+    if (!link) continue;
+    let url = decodeEntities(link[1]);
+    const u = /[?&]u=([^&]+)/.exec(url);
+    if (u) {
+      try {
+        const decoded = Buffer.from(decodeURIComponent(u[1]).replace(/^a1/, ''), 'base64url').toString('utf8');
+        if (/^https?:\/\//.test(decoded)) url = decoded;
+      } catch (e) { /* keep the redirect URL */ }
+    }
+    const snip = /<p[^>]*>([\s\S]*?)<\/p>/.exec(block);
+    const r = usableResult(url, link[2], snip ? snip[1] : '');
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+// DuckDuckGo's HTML results page — fallback when Bing yields nothing.
+async function ddgResults(query, limit) {
+  const html = await fetchText('https://html.duckduckgo.com/html/?q=' + encodeURIComponent(query), 5000);
+  const out = [];
+  const blockRe = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+  let m;
+  while ((m = blockRe.exec(html)) !== null && out.length < limit) {
+    let url = decodeEntities(m[1]);
+    const uddg = /[?&]uddg=([^&]+)/.exec(url);
+    if (uddg) { try { url = decodeURIComponent(uddg[1]); } catch (e) { /* keep raw */ } }
+    const r = usableResult(url, m[2], m[3]);
+    if (r) out.push(r);
+  }
+  return out;
+}
+
+async function webResults(query, limit) {
+  try {
+    const fromBing = await bingResults(query, limit);
+    if (fromBing.length) return fromBing;
+  } catch (e) { console.warn('Bing grounding lookup failed:', e.message); }
+  try {
+    return await ddgResults(query, limit);
+  } catch (e) {
+    console.warn('DDG grounding lookup failed:', e.message);
+    return [];
+  }
+}
+
+// Returns { text, urls } — prompt-ready source material, or null when the
+// lookup produced nothing usable. Never throws: grounding must not break
+// the guide when the web is slow or blocked.
+async function fetchGrounding(vehicle, job) {
+  try {
+    const query = (vehicle ? vehicle + ' ' : '') + job;
+    const results = await webResults(query, 6);
+    if (!results.length) return null;
+    // Fetch the top two readable pages (videos have no readable text).
+    const readable = results.filter(r => !/youtube\.com|youtu\.be/.test(r.url)).slice(0, 2);
+    const pages = await Promise.all(readable.map(async r => {
+      try {
+        const html = await fetchText(r.url, 5000);
+        return { url: r.url, text: stripTags(html).slice(0, 3000) };
+      } catch (e) { return null; }
+    }));
+    const lines = [];
+    results.forEach((r, i) => {
+      lines.push('Source ' + (i + 1) + ': ' + r.title + ' — ' + r.url);
+      if (r.snippet) lines.push('  ' + r.snippet);
+    });
+    pages.filter(Boolean).forEach(p => {
+      lines.push('', 'Page text from ' + p.url + ':', p.text);
+    });
+    console.log('Grounding: ' + results.length + ' results, ' + pages.filter(Boolean).length + ' pages for "' + query + '"');
+    return { text: lines.join('\n'), urls: results.map(r => r.url) };
+  } catch (err) {
+    console.warn('Grounding failed, writing ungrounded:', err.message);
+    return null;
+  }
+}
+
 // ------------------------------------------------------------- endpoints ----
 
 app.get('/', (req, res) => {
@@ -203,7 +333,7 @@ app.get('/api/usage', (req, res) => {
   const plan = typeof req.query.plan === 'string' ? req.query.plan.trim() : '';
   if (!userId || userId.length > 200) return badRequest(res, 'userId is required.');
   if (!Object.prototype.hasOwnProperty.call(PLANS, plan)) {
-    return badRequest(res, 'plan must be one of: free, 2.99, 6.99, 14.99.');
+    return badRequest(res, 'plan must be one of: free, 2.99, 6.99, 9.99.');
   }
   const counts = getCounts(userId);
   const steps = remainingFor(plan, counts.steps, 'steps');
@@ -234,14 +364,18 @@ app.post('/api/step-by-step', async (req, res) => {
   const engine = typeof body.engine === 'string' ? body.engine.trim() : '';
   const job = typeof body.job === 'string' ? body.job.trim() : '';
 
-  const yearNum = Number(year);
-  if (!Number.isInteger(yearNum) || yearNum < 1950 || yearNum > 2027) {
-    return badRequest(res, 'year must be a year between 1950 and 2027.');
+  // Vehicle is optional: a test-procedure question may arrive with no vehicle
+  // picked, and the app no longer invents one. The job is always required;
+  // a year, when given, must be sane.
+  const jobErr = requireString(job, 'job', 300);
+  if (jobErr) return badRequest(res, jobErr);
+  if (year) {
+    const yearNum = Number(year);
+    if (!Number.isInteger(yearNum) || yearNum < 1950 || yearNum > 2027) {
+      return badRequest(res, 'year must be a year between 1950 and 2027.');
+    }
   }
-  for (const [value, field] of [[make, 'make'], [model, 'model'], [job, 'job']]) {
-    const errMsg = requireString(value, field, 200);
-    if (errMsg) return badRequest(res, errMsg);
-  }
+  if (make.length > 200 || model.length > 200) return badRequest(res, 'make/model is too long.');
   if (engine && engine.length > 200) return badRequest(res, 'engine is too long.');
 
   // Cap check first: over-cap users never reach OpenAI.
@@ -251,17 +385,29 @@ app.post('/api/step-by-step', async (req, res) => {
   }
 
   const vehicle = [year, make, model, engine].filter(Boolean).join(' ');
+  const grounding = await fetchGrounding(vehicle, job);
   const prompt = [
-    'You are a repair guide for DIY mechanics. Write a step-by-step repair guide',
-    'for this exact vehicle and job: ' + vehicle + ' — ' + job + '.',
+    'You are a repair guide for DIY mechanics. Write a step-by-step guide',
+    vehicle
+      ? 'for this exact vehicle and job: ' + vehicle + ' — ' + job + '.'
+      : 'for this exact procedure or question: ' + job + '.',
     '',
+    ...(grounding ? [
+      'Real web sources for this exact question were looked up first. Write from',
+      'these sources wherever they cover the job — their steps, specs and',
+      'readings — instead of writing from general memory:',
+      '',
+      grounding.text,
+      '',
+    ] : []),
     'Rules:',
-    '1. Numbered steps only, specific to this exact vehicle and job. No generic',
+    '1. Numbered steps only, specific to this exact ' + (vehicle ? 'vehicle and job' : 'procedure') + '. No generic',
     '   filler, no owner or forum comments dressed up as steps, no unrelated info.',
-    '2. List the exact tools for this job on this vehicle, with socket and wrench',
+    '2. List the exact tools for this job' + (vehicle ? ' on this vehicle' : '') + ', with socket and wrench',
     '   sizes where they apply. Never list generic tools.',
-    '3. Give torque values ONLY when you are confident they are correct for this',
-    '   exact vehicle. If a torque or spec cannot be verified, write ONLY the words',
+    '3. Give torque values and specs ONLY when a source above states them for',
+    '   this exact vehicle, or you are confident they are correct for this exact',
+    '   vehicle. If a torque or spec cannot be verified, write ONLY the words',
     '   "not on file" and no number at all. Never write a torque value with "not on',
     '   file" next to it, and never write a number followed by "(not on file)".',
     '   Never guess or invent a torque, bolt size, or spec.',
@@ -282,7 +428,7 @@ app.post('/api/step-by-step', async (req, res) => {
     const notes = typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '';
     if (!steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
     increment(userId, 'steps'); // count only successful calls
-    res.json({ steps, tools, notes });
+    res.json({ steps, tools, notes, sources: grounding ? grounding.urls : [] });
   } catch (err) {
     handleAiError(res, err);
   }
@@ -309,9 +455,16 @@ app.post('/api/photo-id', async (req, res) => {
     return res.status(429).json({ error: 'limit_reached', remaining: 0 });
   }
 
+  // Optional context the app now sends: the vehicle picked on the Photo page
+  // and any clues the user typed. Both sharpen the identification.
+  const photoVehicle = typeof body.vehicle === 'string' ? body.vehicle.trim().slice(0, 200) : '';
+  const photoClues = typeof body.clues === 'string' ? body.clues.trim().slice(0, 500) : '';
+
   const prompt = [
     'You are looking at a photo of a car part, taken by a DIY mechanic.',
     'Identify the part.',
+    ...(photoVehicle ? ['', 'The photo was taken on this vehicle: ' + photoVehicle + '.'] : []),
+    ...(photoClues ? ['', 'The user adds these clues: ' + photoClues] : []),
     '',
     'Rules:',
     '1. If you are not sure what the part is, say so honestly instead of guessing.',
