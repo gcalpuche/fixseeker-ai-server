@@ -226,7 +226,9 @@ async function searchResearch(query) {
     'test method the top sources teach for that exact fault — including whether the',
     'circuit or component must be powered or under load during the test — and the',
     'numeric readings that separate a good result from a bad one, exactly as the',
-    'sources state them.',
+    'sources state them. Rank the methods the sources teach: put that standard',
+    'method first. Simpler preliminary checks come only after it, labelled as',
+    'preliminary, and only when they can detect the fault being tested for.',
   ].join('\n');
   let lastErr = null;
   for (const toolType of ['web_search', 'web_search_preview']) {
@@ -625,11 +627,13 @@ app.post('/api/step-by-step', async (req, res) => {
     '   Never guess or invent a torque, bolt size, or spec.',
     '4. Note safety warnings that matter for this job (battery, hot parts, fuel,',
     '   lifting the vehicle) briefly.',
-    '5. If this is a test or diagnosis procedure, use the test method the sources',
-    '   teach for the fault — including testing with the circuit powered or under',
-    '   load when the sources call for it — and state the readings that separate a',
-    '   good result from a bad one, as the sources give them. Do not swap in a',
-    '   simpler check that cannot detect the fault being tested for.',
+    '5. If this is a test or diagnosis procedure, lead with the standard test',
+    '   method the sources teach for the fault — it is the first step, not a later',
+    '   one — including testing with the circuit powered or under load when the',
+    '   sources call for it — and state the readings that separate a good result',
+    '   from a bad one, as the sources give them. Do not swap in a simpler check',
+    '   that cannot detect the fault being tested for, and never present such a',
+    '   check as ruling the fault out: state what it can and cannot detect.',
     '',
     'Reply as JSON only, with exactly these keys:',
     '{ "steps": ["1. ...", "2. ..."], "tools": ["...", "..."], "notes": "short notes, including any torque marked not on file" }',
@@ -687,12 +691,21 @@ app.post('/api/photo-id', async (req, res) => {
     '1. If you are not sure what the part is, say so honestly instead of guessing.',
     '2. Keep whatItDoes to one or two plain sentences a DIY mechanic would understand.',
     '3. List only common symptoms that really go with this part failing.',
+    '4. Also assess the part\'s VISIBLE condition in the photo: look for cracks',
+    '   or breaks, bent or missing pieces, heavy rust or corrosion, burnt or',
+    '   melted connectors or wiring, fluid leaks or residue, and belt wear,',
+    '   fraying, or glazing. Judge only what can actually be seen in the photo',
+    '   — never invent damage that is not visible, and never state a certain',
+    '   diagnosis: anything you spot is a possible issue only. Never mention',
+    '   repair costs or prices.',
     '',
     'Reply as JSON only, with exactly these keys:',
     '{ "part": "name of the part, or \\"could not identify\\" if unsure",',
     '  "confidence": "high", "medium", or "low",',
     '  "whatItDoes": "one or two sentences",',
-    '  "commonSymptoms": ["...", "..."] }',
+    '  "commonSymptoms": ["...", "..."],',
+    '  "condition": "No visible damage seen in this photo." OR',
+    '    "Possible issue: <what is seen>. Next check: <the check to run>." }',
   ].join('\n');
 
   try {
@@ -715,8 +728,10 @@ app.post('/api/photo-id', async (req, res) => {
     const whatItDoes = typeof result.whatItDoes === 'string' ? result.whatItDoes : '';
     const commonSymptoms = Array.isArray(result.commonSymptoms)
       ? result.commonSymptoms.map(String) : [];
+    const condition = typeof result.condition === 'string' && result.condition.trim()
+      ? result.condition.trim() : 'No visible damage seen in this photo.';
     increment(userId, 'photos'); // count only successful calls
-    res.json({ part, confidence, whatItDoes, commonSymptoms });
+    res.json({ part, confidence, whatItDoes, commonSymptoms, condition });
   } catch (err) {
     handleAiError(res, err);
   }
