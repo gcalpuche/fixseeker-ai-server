@@ -16,6 +16,10 @@ services:
         sync: false
       # Support email forwarding (POST /api/support). All set in the
       # dashboard only — values never appear in this file or the code.
+      # Resend is the primary transport (Render free blocks SMTP ports);
+      # the SMTP_* vars below are an optional fallback.
+      - key: RESEND_API_KEY
+        sync: false
       - key: SUPPORT_TO
         sync: false
       - key: SMTP_HOST

@@ -16,8 +16,9 @@ It also counts each user's AI use per calendar month and enforces the plan
 caps, so the free tier cannot run up an OpenAI bill.
 
 - **Support messages** — `POST /api/support` forwards a Help-form message
-  from the app to the developer by email (via SMTP). The destination
-  address and the SMTP credentials live only in environment variables;
+  from the app to the developer by email (via the Resend HTTPS API; SMTP
+  is an optional fallback). The destination
+  address and the API credentials live only in environment variables;
   the address never appears in the app or in any server response.
 
 ## Run it locally
@@ -161,7 +162,13 @@ returned to the app or shown anywhere in it.
   `topic` and `name` are optional.
 - Rate limit: 5 messages per IP per hour (in memory) → `429`.
 - Response on success: `{"ok": true}`.
-- If the support env vars are not set on the server, the endpoint answers
+- Sending goes through the **Resend HTTPS API** (`RESEND_API_KEY` set →
+  mail is sent from `onboarding@resend.dev` to `SUPPORT_TO`, with the
+  sender's address as Reply-To). Render's free tier blocks outbound SMTP
+  ports (465/587 hang and fail), which is why the API over HTTPS is the
+  primary transport. If `RESEND_API_KEY` is absent but the `SMTP_*` vars
+  are set, the server falls back to SMTP.
+- If neither transport is configured on the server, the endpoint answers
   `503 {"error":"support_not_configured"}` and sends nothing.
 
 Required environment variables (set in the Render dashboard, never in
@@ -169,11 +176,12 @@ code or in this repo):
 
 | Variable | Value |
 | --- | --- |
+| `RESEND_API_KEY` | API key from the Resend dashboard — the primary sending transport |
 | `SUPPORT_TO` | The developer's email address — where support mail is delivered |
-| `SMTP_HOST` | `smtp.gmail.com` |
-| `SMTP_PORT` | `465` |
-| `SMTP_USER` | The Gmail address the mail is sent from |
-| `SMTP_PASS` | A Gmail **App Password** for that account (requires 2-Step Verification on the account; the normal account password will not work) |
+| `SMTP_HOST` | `smtp.gmail.com` (optional fallback transport) |
+| `SMTP_PORT` | `465` (optional fallback transport) |
+| `SMTP_USER` | The Gmail address the mail is sent from (optional fallback transport) |
+| `SMTP_PASS` | A Gmail **App Password** for that account (requires 2-Step Verification on the account; the normal account password will not work) (optional fallback transport) |
 
 ### Errors
 
@@ -193,8 +201,8 @@ code or in this repo):
    the variable `OPENAI_API_KEY` with Gian's OpenAI key as the value.
    **That dashboard field is where the key is entered — nowhere else.**
    The key is never written into the repo. For support email forwarding,
-   also add `SUPPORT_TO`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, and
-   `SMTP_PASS` there (see POST /api/support above).
+   also add `RESEND_API_KEY` and `SUPPORT_TO` there (the `SMTP_*` vars are
+   an optional fallback — see POST /api/support above).
 4. Render gives the service a URL like
    `https://fixseeker-ai-server.onrender.com`. That is the URL the app calls.
    Note: on the free tier Render spins the service down after inactivity,

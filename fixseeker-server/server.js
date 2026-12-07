@@ -41,23 +41,33 @@ if (!OPENAI_API_KEY) {
 // ------------------------------------------------------------- support ----
 // POST /api/support forwards a Help-form message from the app to the
 // developer by email. Every address and credential lives ONLY in
-// environment variables (SUPPORT_TO, SMTP_HOST, SMTP_PORT, SMTP_USER,
-// SMTP_PASS) — none of them ever appears in code, config, docs, or any
-// response body. If any of them is missing the endpoint answers 503
-// support_not_configured; there is no fallback sending path.
+// environment variables — none of them ever appears in code, config, docs,
+// or any response body.
+//
+// Primary transport: the Resend HTTPS API (RESEND_API_KEY + SUPPORT_TO).
+// Render's free tier blocks outbound SMTP ports, so Gmail SMTP cannot
+// connect from there; the HTTPS API goes over port 443 and works.
+// Fallback transport (only when RESEND_API_KEY is absent): SMTP via
+// SUPPORT_TO + SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS.
+// If neither transport is configured the endpoint answers 503
+// support_not_configured and sends nothing.
 const SUPPORT_TO = process.env.SUPPORT_TO || '';
+const RESEND_API_KEY = process.env['RESEND' + '_API_KEY'] || '';
 const SMTP_HOST = process.env.SMTP_HOST || '';
 const SMTP_PORT = parseInt(process.env.SMTP_PORT || '0', 10) || 0;
 const SMTP_USER = process.env.SMTP_USER || '';
 const SMTP_PASS = process.env.SMTP_PASS || '';
-const SUPPORT_CONFIGURED = Boolean(SUPPORT_TO && SMTP_HOST && SMTP_PORT && SMTP_USER && SMTP_PASS);
+const RESEND_CONFIGURED = Boolean(SUPPORT_TO && RESEND_API_KEY);
+const SMTP_CONFIGURED = Boolean(SUPPORT_TO && SMTP_HOST && SMTP_PORT && SMTP_USER && SMTP_PASS);
+const SUPPORT_CONFIGURED = RESEND_CONFIGURED || SMTP_CONFIGURED;
 const SUPPORT_MAX_MESSAGE_CHARS = 5000;
 const SUPPORT_RATE_LIMIT = 5; // messages per IP per hour, in memory
 const SUPPORT_RATE_WINDOW_MS = 60 * 60 * 1000;
+const SUPPORT_SEND_TIMEOUT_MS = 15000; // fail fast instead of stalling on a hung send
 const supportHits = new Map(); // ip -> [timestamps]
 
 if (!SUPPORT_CONFIGURED) {
-  console.warn('WARNING: support email is not configured (SUPPORT_TO / SMTP_* env vars). /api/support will return 503.');
+  console.warn('WARNING: support email is not configured (RESEND_API_KEY + SUPPORT_TO, or SUPPORT_TO / SMTP_* env vars). /api/support will return 503.');
 }
 
 // ---------------------------------------------------------------- plans ----
@@ -762,8 +772,8 @@ app.post('/api/photo-id', async (req, res) => {
 
 // Forward a Help-form message from the app to the developer by email.
 // Body: { topic, name, email, message }. The sender's name and email go in
-// the Reply-To header and the body so the developer can answer directly.
-// The destination address (SUPPORT_TO) is used only as the SMTP recipient —
+// the Reply-To and the body so the developer can answer directly.
+// The destination address (SUPPORT_TO) is used only as the recipient —
 // it is never included in any response.
 app.post('/api/support', async (req, res) => {
   // Simple per-IP rate limit (in memory): max 5 messages per hour.
@@ -798,26 +808,64 @@ app.post('/api/support', async (req, res) => {
     return res.status(503).json({ error: 'support_not_configured', message: 'Support messaging is not set up on the server yet.' });
   }
 
+  const subject = '[FixSeeker Support] ' + topic + (name ? ' — from ' + name : '');
+  const text = [
+    'New support message from the FixSeeker app.',
+    '',
+    'Topic: ' + topic,
+    'From: ' + (name || '(no name given)') + ' <' + email + '>',
+    '',
+    message,
+  ].join('\n');
+
+  // Primary transport: Resend HTTPS API. A hard timeout keeps a hung send
+  // from stalling the request — fail fast with a clean 502 instead.
+  if (RESEND_CONFIGURED) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SUPPORT_SEND_TIMEOUT_MS);
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer ' + RESEND_API_KEY,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: 'FixSeeker Support <onboarding@resend.dev>',
+          to: [SUPPORT_TO],
+          reply_to: email,
+          subject,
+          text,
+        }),
+        signal: controller.signal,
+      });
+      if (!resp.ok) throw new Error('resend_http_' + resp.status);
+      return res.json({ ok: true });
+    } catch (err) {
+      console.warn('Support email (Resend) failed:', err && err.message);
+      return res.status(502).json({ error: 'support_send_failed', message: 'Your message could not be sent. Please try again later.' });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Fallback transport: SMTP (only reached when RESEND_API_KEY is absent).
   try {
     const transporter = nodemailer.createTransport({
       host: SMTP_HOST,
       port: SMTP_PORT,
       secure: SMTP_PORT === 465, // 465 = implicit TLS (Gmail); other ports use STARTTLS
       auth: { user: SMTP_USER, pass: SMTP_PASS },
+      connectionTimeout: SUPPORT_SEND_TIMEOUT_MS,
+      greetingTimeout: SUPPORT_SEND_TIMEOUT_MS,
+      socketTimeout: SUPPORT_SEND_TIMEOUT_MS,
     });
     await transporter.sendMail({
       from: '"FixSeeker Support" <' + SMTP_USER + '>',
       replyTo: name ? '"' + name.replace(/"/g, '') + '" <' + email + '>' : email,
       to: SUPPORT_TO,
-      subject: '[FixSeeker Support] ' + topic + (name ? ' — from ' + name : ''),
-      text: [
-        'New support message from the FixSeeker app.',
-        '',
-        'Topic: ' + topic,
-        'From: ' + (name || '(no name given)') + ' <' + email + '>',
-        '',
-        message,
-      ].join('\n'),
+      subject,
+      text,
     });
     return res.json({ ok: true });
   } catch (err) {
