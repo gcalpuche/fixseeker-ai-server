@@ -15,6 +15,11 @@ A small server that powers the live AI features in the Fixseeker app:
 It also counts each user's AI use per calendar month and enforces the plan
 caps, so the free tier cannot run up an OpenAI bill.
 
+- **Support messages** — `POST /api/support` forwards a Help-form message
+  from the app to the developer by email (via SMTP). The destination
+  address and the SMTP credentials live only in environment variables;
+  the address never appears in the app or in any server response.
+
 ## Run it locally
 
 ```bash
@@ -136,12 +141,47 @@ Response:
 Unlimited limits come back as `null` (for example `stepsLimit: null` on a
 paid plan).
 
+### POST /api/support
+
+Forwards a Help-form message from the app to the developer by email. The
+app shows only a "Sent" confirmation — the destination address is never
+returned to the app or shown anywhere in it.
+
+```json
+{
+  "topic": "Problem with the app",
+  "name": "Sam",
+  "email": "sam@example.com",
+  "message": "The camera button does nothing on my phone."
+}
+```
+
+- `message` is required (max 5,000 characters); `email` must be a valid
+  address so the developer can reply (it goes in the email's Reply-To);
+  `topic` and `name` are optional.
+- Rate limit: 5 messages per IP per hour (in memory) → `429`.
+- Response on success: `{"ok": true}`.
+- If the support env vars are not set on the server, the endpoint answers
+  `503 {"error":"support_not_configured"}` and sends nothing.
+
+Required environment variables (set in the Render dashboard, never in
+code or in this repo):
+
+| Variable | Value |
+| --- | --- |
+| `SUPPORT_TO` | The developer's email address — where support mail is delivered |
+| `SMTP_HOST` | `smtp.gmail.com` |
+| `SMTP_PORT` | `465` |
+| `SMTP_USER` | The Gmail address the mail is sent from |
+| `SMTP_PASS` | A Gmail **App Password** for that account (requires 2-Step Verification on the account; the normal account password will not work) |
+
 ### Errors
 
 - `400` — missing or bad input (`{"error":"bad_request","message":"..."}`).
 - `429` — over the monthly cap (`{"error":"limit_reached","remaining":0}`).
 - `502` — OpenAI could not be reached or its reply could not be read.
-- `503` — no API key is set on the server.
+- `503` — no API key is set on the server; on `/api/support`, the support
+  email env vars are not set (`support_not_configured`).
 - `404` — unknown endpoint.
 
 ## Deploy it (Render, free tier)
@@ -152,7 +192,9 @@ paid plan).
 3. In the Render dashboard, open the service, go to **Environment**, and add
    the variable `OPENAI_API_KEY` with Gian's OpenAI key as the value.
    **That dashboard field is where the key is entered — nowhere else.**
-   The key is never written into the repo.
+   The key is never written into the repo. For support email forwarding,
+   also add `SUPPORT_TO`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, and
+   `SMTP_PASS` there (see POST /api/support above).
 4. Render gives the service a URL like
    `https://fixseeker-ai-server.onrender.com`. That is the URL the app calls.
    Note: on the free tier Render spins the service down after inactivity,

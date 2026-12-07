@@ -12,3 +12,17 @@ services:
     envVars:
       - key: OPENAI_API_KEY
         sync: false
+      - key: SERPER_API_KEY
+        sync: false
+      # Support email forwarding (POST /api/support). All set in the
+      # dashboard only — values never appear in this file or the code.
+      - key: SUPPORT_TO
+        sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false

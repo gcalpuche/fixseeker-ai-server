@@ -24,6 +24,7 @@
 const express = require('express');
 const fs = require('fs');
 const path = require('path');
+const nodemailer = require('nodemailer');
 
 const PORT = process.env.PORT || 3000;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
@@ -35,6 +36,28 @@ const MAX_IMAGE_CHARS = 7000000; // ~5 MB of image data as base64
 
 if (!OPENAI_API_KEY) {
   console.warn('WARNING: OPENAI_API_KEY is not set. AI endpoints will return 503 until it is set.');
+}
+
+// ------------------------------------------------------------- support ----
+// POST /api/support forwards a Help-form message from the app to the
+// developer by email. Every address and credential lives ONLY in
+// environment variables (SUPPORT_TO, SMTP_HOST, SMTP_PORT, SMTP_USER,
+// SMTP_PASS) — none of them ever appears in code, config, docs, or any
+// response body. If any of them is missing the endpoint answers 503
+// support_not_configured; there is no fallback sending path.
+const SUPPORT_TO = process.env.SUPPORT_TO || '';
+const SMTP_HOST = process.env.SMTP_HOST || '';
+const SMTP_PORT = parseInt(process.env.SMTP_PORT || '0', 10) || 0;
+const SMTP_USER = process.env.SMTP_USER || '';
+const SMTP_PASS = process.env.SMTP_PASS || '';
+const SUPPORT_CONFIGURED = Boolean(SUPPORT_TO && SMTP_HOST && SMTP_PORT && SMTP_USER && SMTP_PASS);
+const SUPPORT_MAX_MESSAGE_CHARS = 5000;
+const SUPPORT_RATE_LIMIT = 5; // messages per IP per hour, in memory
+const SUPPORT_RATE_WINDOW_MS = 60 * 60 * 1000;
+const supportHits = new Map(); // ip -> [timestamps]
+
+if (!SUPPORT_CONFIGURED) {
+  console.warn('WARNING: support email is not configured (SUPPORT_TO / SMTP_* env vars). /api/support will return 503.');
 }
 
 // ---------------------------------------------------------------- plans ----
@@ -734,6 +757,72 @@ app.post('/api/photo-id', async (req, res) => {
     res.json({ part, confidence, whatItDoes, commonSymptoms, condition });
   } catch (err) {
     handleAiError(res, err);
+  }
+});
+
+// Forward a Help-form message from the app to the developer by email.
+// Body: { topic, name, email, message }. The sender's name and email go in
+// the Reply-To header and the body so the developer can answer directly.
+// The destination address (SUPPORT_TO) is used only as the SMTP recipient —
+// it is never included in any response.
+app.post('/api/support', async (req, res) => {
+  // Simple per-IP rate limit (in memory): max 5 messages per hour.
+  const ip = String((req.headers['x-forwarded-for'] || '')).split(',')[0].trim()
+    || req.ip || (req.socket && req.socket.remoteAddress) || 'unknown';
+  const now = Date.now();
+  const hits = (supportHits.get(ip) || []).filter((t) => now - t < SUPPORT_RATE_WINDOW_MS);
+  if (hits.length >= SUPPORT_RATE_LIMIT) {
+    supportHits.set(ip, hits);
+    return res.status(429).json({ error: 'rate_limited', message: 'Too many messages from this device. Please try again later.' });
+  }
+  hits.push(now);
+  supportHits.set(ip, hits);
+
+  const body = req.body || {};
+  // Strip CR/LF from anything that lands in a mail header.
+  const cleanHeader = (v, max) => String(v == null ? '' : v).replace(/[\r\n]+/g, ' ').trim().slice(0, max);
+  const topic = cleanHeader(body.topic, 100) || 'General';
+  const name = cleanHeader(body.name, 200);
+  const email = cleanHeader(body.email, 254);
+  const message = typeof body.message === 'string' ? body.message.trim() : '';
+
+  if (!message) return badRequest(res, 'message is required.');
+  if (message.length > SUPPORT_MAX_MESSAGE_CHARS) {
+    return badRequest(res, 'message is too long (max ' + SUPPORT_MAX_MESSAGE_CHARS + ' characters).');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return badRequest(res, 'a valid email is required so the developer can reply.');
+  }
+
+  if (!SUPPORT_CONFIGURED) {
+    return res.status(503).json({ error: 'support_not_configured', message: 'Support messaging is not set up on the server yet.' });
+  }
+
+  try {
+    const transporter = nodemailer.createTransport({
+      host: SMTP_HOST,
+      port: SMTP_PORT,
+      secure: SMTP_PORT === 465, // 465 = implicit TLS (Gmail); other ports use STARTTLS
+      auth: { user: SMTP_USER, pass: SMTP_PASS },
+    });
+    await transporter.sendMail({
+      from: '"FixSeeker Support" <' + SMTP_USER + '>',
+      replyTo: name ? '"' + name.replace(/"/g, '') + '" <' + email + '>' : email,
+      to: SUPPORT_TO,
+      subject: '[FixSeeker Support] ' + topic + (name ? ' — from ' + name : ''),
+      text: [
+        'New support message from the FixSeeker app.',
+        '',
+        'Topic: ' + topic,
+        'From: ' + (name || '(no name given)') + ' <' + email + '>',
+        '',
+        message,
+      ].join('\n'),
+    });
+    return res.json({ ok: true });
+  } catch (err) {
+    console.warn('Support email failed:', err && err.message);
+    return res.status(502).json({ error: 'support_send_failed', message: 'Your message could not be sent. Please try again later.' });
   }
 });
 
