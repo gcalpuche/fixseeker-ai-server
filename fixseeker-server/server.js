@@ -22,6 +22,15 @@
 // deploy — the old numeric `steps` counts were raw call counts (re-runs of
 // the same search counted again and again) and were not carried over.
 //
+// Tool-size enforcement (added 2026-12-10): generation is
+// nondeterministic, and a weak draw can return generic set names
+// ("Socket wrench set (specific sizes not on file)") for a guide whose
+// own steps name concrete sizes. After generation, the sizes named in
+// the steps are mined and — when the tools list carries none of them —
+// merged into the tools list as concrete entries, dropping the generic
+// set entries they supersede. Sizes are never invented: only sizes the
+// steps themselves state are used.
+//
 // Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
 // (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
 // real web results for the exact vehicle + question and feeds the top
@@ -193,6 +202,131 @@ function scrubNotOnFile(text) {
   return String(text)
     .replace(/\d+(?:\.\d+)?\s*(?:lb-ft|ft-lb|ft\.?\s*lbs?|in-lb|Nm|N·m)\s*\(not on file\)/gi, 'not on file')
     .replace(/\d+(?:\.\d+)?\s*\(not on file\)/gi, 'not on file');
+}
+
+// ------------------------------------------------------- tool sizes ----
+// Guide generation is nondeterministic (added 2026-12-10): a weak draw
+// can return a tools list of pure generic set names — "Socket wrench
+// set (specific sizes not on file)", "Screwdriver set" — even when its
+// own steps name concrete sizes (a T15 Torx screw, 7 mm and 10 mm
+// fasteners). The Tools Needed panel then shows generic sets while the
+// steps right above it name the sizes. Enforce after generation: mine
+// the sizes the STEPS name, and when the tools list carries none of
+// them, merge concrete entries for those sizes into the tools list and
+// drop the generic set entries the mined entries supersede. Sizes are
+// only ever taken from the steps themselves — never invented. Tools
+// that already carry a size the steps name, and steps that name no
+// sizes at all, pass through untouched.
+
+// The size tokens a piece of text carries, normalized for comparison
+// ("7 mm"/"7mm" -> "7mm", "T15" -> "t15", "3/8 in" -> "3/8in").
+function sizeTokensIn(text) {
+  const out = new Set();
+  const t = String(text || '');
+  let m;
+  const mmRe = /\b(\d+(?:\.\d+)?)\s?mm\b/gi;
+  while ((m = mmRe.exec(t)) !== null) out.add(m[1] + 'mm');
+  const torxRe = /\bT(\d{2})\b/g;
+  while ((m = torxRe.exec(t)) !== null) out.add('t' + m[1]);
+  const saeRe = /\b(\d+)\/(\d+)\s?(?:in\b|inch\b|")/gi;
+  while ((m = saeRe.exec(t)) !== null) out.add(m[1] + '/' + m[2] + 'in');
+  return out;
+}
+
+// Mine concrete tool entries from step text, in first-appearance
+// order. A metric/SAE size's tool family comes from the words around
+// it in the same step: hex/Allen wording -> hex key, wrench wording ->
+// wrench, otherwise a socket. A Torx size -> a driver bit. A metric
+// size sitting in a feeler-gauge / gap / clearance context is a
+// measurement, not a fastener size, and is skipped.
+function mineStepToolSizes(steps) {
+  const text = (steps || []).join('\n');
+  const found = [];
+  const seen = new Set();
+  const push = (at, entry) => {
+    const k = entry.toLowerCase();
+    if (seen.has(k)) return;
+    seen.add(k);
+    found.push({ at, entry });
+  };
+  const ctxAround = (at, len) => text.slice(Math.max(0, at - 40), at + len + 40);
+  const familyFor = (ctx, label) => {
+    if (/hex|allen/i.test(ctx)) return label + ' hex key';
+    if (/wrench/i.test(ctx)) return label + ' wrench';
+    return label + ' socket';
+  };
+  let m;
+  const mmRe = /\b(\d+(?:\.\d+)?)\s?mm\b/gi;
+  while ((m = mmRe.exec(text)) !== null) {
+    const ctx = ctxAround(m.index, m[0].length);
+    if (/feeler|gap|clearance|thick|depth/i.test(ctx)) continue;
+    push(m.index, familyFor(ctx, m[1] + ' mm'));
+  }
+  const torxRe = /\bT(\d{2})\b/g;
+  while ((m = torxRe.exec(text)) !== null) {
+    push(m.index, 'T' + m[1] + ' driver bit');
+  }
+  const saeRe = /\b(\d+)\/(\d+)\s?(?:in\b|inch\b|")/gi;
+  while ((m = saeRe.exec(text)) !== null) {
+    push(m.index, familyFor(ctxAround(m.index, m[0].length), m[1] + '/' + m[2] + ' in'));
+  }
+  found.sort((a, b) => a.at - b.at);
+  return found.map((f) => f.entry);
+}
+
+// A tools entry is a pure generic set name when it pairs a set/kit
+// word with a tool-family word ("socket wrench set", "screwdriver
+// set"), or when it admits its sizes are "not on file".
+function isGenericSetTool(entry) {
+  const t = String(entry || '');
+  if (/not on file/i.test(t)) return true;
+  return /\b(set|kit)\b/i.test(t) &&
+    /\b(socket|wrench|screwdriver|driver|torx|hex|allen|bit|tool|ratchet)s?\b/i.test(t);
+}
+
+function genericSetFamily(entry) {
+  const t = String(entry || '').toLowerCase();
+  if (/socket/.test(t)) return 'socket';
+  if (/hex|allen/.test(t)) return 'hex';
+  // Torx bits are driver bits, so torx/screwdriver/driver sets share
+  // the one "driver" family the mined driver-bit entries carry.
+  if (/torx|screwdriver|driver|bit/.test(t)) return 'driver';
+  if (/wrench/.test(t)) return 'wrench';
+  return 'tool';
+}
+
+function minedEntryFamily(entry) {
+  const t = String(entry || '').toLowerCase();
+  if (/driver bit/.test(t)) return 'driver';
+  if (/hex key/.test(t)) return 'hex';
+  if (/socket/.test(t)) return 'socket';
+  if (/wrench/.test(t)) return 'wrench';
+  return 'tool';
+}
+
+function enforceToolSizes(steps, tools) {
+  const list = Array.isArray(tools) ? tools : [];
+  const mined = mineStepToolSizes(steps);
+  if (!mined.length) return list;
+  const toolTokens = sizeTokensIn(list.join(' '));
+  const minedTokens = sizeTokensIn(mined.join(' '));
+  // The tools already carry at least one size the steps name — the
+  // generation did its job; pass the list through unchanged.
+  for (const tok of minedTokens) {
+    if (toolTokens.has(tok)) return list;
+  }
+  const minedFamilies = new Set(mined.map(minedEntryFamily));
+  const kept = list.filter((t) => {
+    if (!isGenericSetTool(t)) return true;
+    // A set entry that admits its sizes are "not on file" never
+    // survives once real sizes have been mined from the steps.
+    if (/not on file/i.test(String(t))) return false;
+    // A generic set survives only when no mined entry covers its
+    // family (socket sets are covered by mined sockets, screwdriver
+    // sets by mined driver bits, and so on).
+    return !minedFamilies.has(genericSetFamily(t));
+  });
+  return mined.concat(kept);
 }
 
 function requireUserAndPlan(req, res) {
@@ -739,7 +873,11 @@ app.post('/api/step-by-step', async (req, res) => {
       TEXT_MODEL
     );
     const steps = Array.isArray(result.steps) ? result.steps.map(String).map(scrubNotOnFile) : [];
-    const tools = Array.isArray(result.tools) ? result.tools.map(String).map(scrubNotOnFile) : [];
+    const rawTools = Array.isArray(result.tools) ? result.tools.map(String).map(scrubNotOnFile) : [];
+    // A weak generation can return generic set names for tools while
+    // its own steps name the sizes — enforce the mined sizes here so
+    // every client of this endpoint gets them (see enforceToolSizes).
+    const tools = enforceToolSizes(steps, rawTools);
     const notes = typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '';
     if (!steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
     // Count only successful calls, and only once per distinct search:

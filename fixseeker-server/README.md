@@ -58,6 +58,15 @@ the server still starts, but the AI endpoints answer 503 until it is set.
   each such call counts once. Key-based counting started fresh at this
   deploy — the old numeric call counts were not carried over. Photo IDs
   still count per successful call, exactly as before.
+- **Tool sizes are enforced against the guide's own steps** (2026-12-10):
+  generation is nondeterministic, and a weak draw can return generic set
+  names ("Socket wrench set (specific sizes not on file)") for a guide
+  whose steps name concrete sizes (T15, 7 mm, 10 mm). Before responding,
+  the server mines the sizes the steps name and — when the tools list
+  carries none of them — merges concrete entries for those sizes into
+  the tools list and drops the generic set entries they supersede.
+  Sizes are never invented: only sizes stated in the steps are used,
+  and guides whose steps name no sizes pass through unchanged.
 - When a user is over their cap the server answers **HTTP 429** with
   `{"error":"limit_reached","remaining":0}` and **does not call OpenAI**.
 - Counts live in `usage.json` next to `server.js`. It is gitignored, so it
