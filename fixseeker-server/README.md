@@ -94,6 +94,33 @@ the server still starts, but the AI endpoints answer 503 until it is set.
   dealer-only markers or leads with a part swap; the response's
   `grounding` debug string gains a `| diyregen` note when it fired.
   Counting is unchanged — still one use per distinct search.
+- **Guide research runs through Serper first** (2026-12-10): every
+  gate above compares the guide against its research, and the
+  Responses-API web-search research proved to be the weak link — few
+  and wildly variable sources (2–6 URLs; sometimes the right DIY
+  pages, sometimes dealer TSBs, sometimes almost nothing). Guides now
+  research through Serper (the same Google-results provider as
+  `/api/search`, `SERPER_API_KEY`) with the bare query a person would
+  type — year, make, model, job; no engine/trim — taking the top ~5
+  organic results and fetching their page text. A symptom job leads
+  with a diagnosis framing ("… causes diagnose"); a thin first pass
+  (fewer than 3 sources) earns one top-up pass with the alternate
+  query, at most 2 Serper calls per guide. The web-search research
+  remains as the fallback when Serper returns nothing usable or
+  errors, with its own top-up. The response's `grounding` debug string
+  names the producing path: `serper ok (n urls)` vs
+  `websearch ok (n urls)`. Serper failures never fail the guide.
+- **Deflection gate** (2026-12-10): a guide whose first two steps
+  send the reader to a dealership, a service manual, or a
+  subscription service (AllData, TechConnect, "consult a
+  professional") — or whose tools list has no concrete entry while
+  the research holds concrete specifics — is regenerated once as the
+  hands-on procedure itself; the `grounding` debug string gains a
+  `| deflregen` note when it fired. The symptom gate's dealer
+  markers also grew TSB artifacts: a numbered "repair instruction"
+  reference, and an early directive to replace a control module tied
+  to a part number. Counting is unchanged throughout — any
+  regeneration still counts exactly one use per distinct search.
 - When a user is over their cap the server answers **HTTP 429** with
   `{"error":"limit_reached","remaining":0}` and **does not call OpenAI**.
 - Counts live in `usage.json` next to `server.js`. It is gitignored, so it

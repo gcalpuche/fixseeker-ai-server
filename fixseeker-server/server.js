@@ -65,6 +65,29 @@
 // is unaffected — still exactly one use per distinct search. The
 // grounding debug string gains a "| diyregen" note when it fired.
 //
+// Research layer rebuilt (2026-12-10): every gate above compares the
+// guide against its research, so the gates are only as good as the
+// research — and the Responses-API web_search research proved to be
+// the weak link: few and wildly variable sources (2–6 URLs, sometimes
+// the right DIY pages, sometimes dealer TSBs, sometimes almost
+// nothing). Guide research now runs through Serper first — the same
+// Google-results provider /api/search uses — with the bare query a
+// person would type ("<year> <make> <model> <job>", no engine/trim),
+// fetching the top results' page text with the existing scraping
+// machinery. The web_search research stays as the fallback when
+// Serper returns nothing usable or errors, and the grounding top-up
+// (a second, simpler query when the first comes back thin) applies on
+// whichever path produced the research. The grounding debug string
+// names the path: "serper ok (n urls)" vs "websearch ok (n urls)".
+// A deflection gate joins the other gates: a guide whose first steps
+// send the reader to a dealership, a service manual, or a subscription
+// service — or whose tools are all "not on file" while the research
+// holds concrete specifics — is regenerated once as the hands-on
+// procedure itself ("| deflregen"). The symptom gate's dealer markers
+// also grew TSB artifacts: a numbered "repair instruction" reference,
+// and an early directive to replace a control module tied to a part
+// number (the EKPS draw that slipped through carried both).
+//
 // Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
 // (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
 // real web results for the exact vehicle + question and feeds the top
@@ -395,6 +418,55 @@ function missingResearchSizes(grounding, steps) {
   return [...researchTokens];
 }
 
+// -------------------------------------------------- deflection gate ----
+// The third weak-draw failure mode (2026-12-10): the guide gives up
+// and sends the reader elsewhere — step 1 "Contact a Cadillac
+// dealership's service department to obtain the official service
+// manual", step 2 "subscribe to ACDelco TechConnect or AllData", tools
+// ["Not on file"], a dozen steps of "follow the service manual". A
+// deflection in the FIRST TWO steps is the tell: a real guide may
+// mention a manual in passing, but it never leads with sending the
+// reader away. The gate also fires when the tools list carries no
+// concrete entry at all (empty, or only "not on file" admissions)
+// while the research holds concrete specifics — sizes, pressures,
+// voltages, resistances — the guide could have used AND the steps
+// ignored those specifics too. A hands-on guide whose steps use the
+// research's sizes but whose tools list lagged is NOT a deflection:
+// enforceToolSizes repairs that list deterministically, with no
+// regeneration (the earlier rounds' contract).
+const DEFLECTION_MARKERS = [
+  /\bdealership\b/i,
+  /service manual/i,
+  /\balldata\b/i,
+  /\btechconnect\b/i,
+  /consult a professional/i,
+  /\bsubscri(be|ption|bing)\b/i,
+];
+
+// Concrete specifics in research text: fastener sizes, or a number
+// carrying a physical unit a DIY guide would quote.
+function researchHasSpecifics(text) {
+  if (!text) return false;
+  if (sizeTokensIn(text).size) return true;
+  return /\b\d+(?:\.\d+)?\s?(psi|volts?|ohms?|nm|n·m|lb-ft|ft-lb|in-lb|°[cf]\b|mmhg|kpa)\b/i.test(text);
+}
+
+// Why a guide of ANY kind must be regenerated for deflecting, or null.
+function deflectionProblem(guide, grounding) {
+  if (!guide) return null;
+  const firstTwo = (guide.steps || []).slice(0, 2).join('\n');
+  for (const re of DEFLECTION_MARKERS) {
+    if (re.test(firstTwo)) return 'leads with a deflection (' + re.source + ')';
+  }
+  const tools = Array.isArray(guide.tools) ? guide.tools : [];
+  const anyConcreteTool = tools.some((t) => !/not on file/i.test(String(t)));
+  if (!anyConcreteTool && grounding && researchHasSpecifics(grounding.text)
+      && !researchHasSpecifics((guide.steps || []).join(' '))) {
+    return 'tools list has no concrete entry while the research provides specifics';
+  }
+  return null;
+}
+
 // ----------------------------------------------------- symptom gate ----
 // A symptom job ("car stalls after start up") needs a DIY diagnosis,
 // not a dealer TSB procedure. The classifier is deliberately simple
@@ -452,6 +524,11 @@ const DEALER_ONLY_MARKERS = [
   /\bCAS\b/,
   /dealer(-|\s)?only/i,
   /\bdealership\b/i,
+  // A numbered factory repair-instruction reference ("repair
+  // instruction 16 14 500") is a TSB artifact — a DIY diagnosis never
+  // sends the reader to one. Added after the EKPS draw slipped past
+  // every marker above (2026-12-10).
+  /repair instructions?\s*(no\.?\s*)?\d/i,
 ];
 
 const BASIC_CHECK_WORDS =
@@ -472,6 +549,22 @@ function leadsWithReplacement(steps) {
   return false;
 }
 
+// True when one of the first three steps directs replacing a control
+// module or control unit that the same step ties to a part number —
+// the TSB pattern ("if the part number is 16 14 7 447 895, replace
+// both the fuse and the EKPS control module"). A basic check earlier
+// in the guide does not excuse it: the swap is still being prescribed
+// off a part number before any diagnosis has run.
+function leadsWithModulePartSwap(steps) {
+  const first = (steps || []).slice(0, 3);
+  for (const s of first) {
+    if (!/\b(replace|install|swap)\b/i.test(s)) continue;
+    if (!/\b(control module|control unit|module|ecu|dme|ekps)\b/i.test(s)) continue;
+    if (/(\bp\/?n\b|part (number|no\.?\b)|#\s?\d|\b\d{2}\s\d{2}\s\d{3,}\b|\b\d{7,}\b)/i.test(s)) return true;
+  }
+  return false;
+}
+
 // Why a symptom job's guide must be regenerated, or null when it is a
 // usable DIY diagnosis: it contains dealer-only content, or it leads
 // with a module/part replacement before any basic check.
@@ -481,6 +574,7 @@ function symptomGuideProblem(jobKind, guide) {
   for (const re of DEALER_ONLY_MARKERS) {
     if (re.test(text)) return 'dealer-only content (' + re.source + ')';
   }
+  if (leadsWithModulePartSwap(guide.steps)) return 'prescribes a control-module swap off a part number';
   if (leadsWithReplacement(guide.steps)) return 'leads with a part swap before any basic check';
   return null;
 }
@@ -561,13 +655,16 @@ function handleAiError(res, err) {
 // question and hand the model the top sources to write from. Sources Gian
 // has banned from the app never ground a guide either.
 //
-// Primary path: OpenAI's own web search does the research — scraping
-// search engines from a datacenter IP proved unreliable (bot walls and
-// off-topic results, e.g. dictionary pages for the word "use", 2026-12-04).
-// The first attempt used the gpt-4o-search-preview chat model, which OpenAI
-// has since deprecated (live check 2026-12-04: HTTP 404 "model deprecated"),
-// so the research runs through the Responses API with the web_search tool
-// on the regular guide model. The scraping path below stays as a fallback.
+// Primary path (2026-12-10): Serper — Google's own results, the same
+// provider /api/search uses — queried with the bare question a person
+// would type, with the top results' page text fetched and handed to
+// the writer. The web-search model research below (Responses API with
+// the web_search tool) was the primary until live probing showed its
+// sources are few and wildly variable; it is now the fallback when
+// Serper returns nothing usable or errors, and the search-engine
+// scraping path stays as the last resort. Whichever path produced the
+// research, a thin result (fewer than 3 sources) earns one top-up
+// retry with a simpler query before anything is accepted.
 const RESPONSES_URL = 'https://api.openai.com/v1/responses';
 
 async function searchResearch(query) {
@@ -755,15 +852,93 @@ function isRelevant(result, terms) {
 // instead of the host's log viewer.
 let lastGroundingDebug = 'not run yet';
 
-async function fetchGrounding(vehicle, job) {
+// One Serper research pass for a guide query: Google's top organic
+// results with their page text, in the same prompt-ready shape the
+// other research paths return. Returns null when the pass produced
+// nothing usable (no results, or no snippet or page text at all).
+async function serperResearch(query) {
+  const results = await serperSearch(query, 'web');
+  const top = results.slice(0, 5);
+  if (!top.length) return null;
+  // Fetch the top readable pages (videos have no readable text) with
+  // the same scraping machinery the fallback path uses.
+  const readable = top.filter(r => !/youtube\.com|youtu\.be/.test(r.url)).slice(0, 3);
+  const pages = await Promise.all(readable.map(async r => {
+    try {
+      const html = await fetchText(r.url, 6000);
+      return { url: r.url, text: stripTags(html).slice(0, 3000) };
+    } catch (e) { return null; }
+  }));
+  const goodPages = pages.filter(Boolean);
+  const contentChars = top.reduce((n, r) => n + (r.snippet || '').length, 0)
+    + goodPages.reduce((n, p) => n + p.text.length, 0);
+  if (!contentChars) return null;
+  const lines = [];
+  top.forEach((r, i) => {
+    lines.push('Source ' + (i + 1) + ': ' + r.title + ' — ' + r.url);
+    if (r.snippet) lines.push('  ' + r.snippet);
+  });
+  goodPages.forEach(p => {
+    lines.push('', 'Page text from ' + p.url + ':', p.text);
+  });
+  console.log('Grounding (serper): ' + top.length + ' results, ' + goodPages.length + ' pages for "' + query + '"');
+  return { text: lines.join('\n'), urls: top.map(r => r.url) };
+}
+
+// Serper research for one guide, with the top-up rule: at most two
+// Serper calls per guide, and a thin first pass (fewer than 3
+// sources) earns a second pass with the alternate query — for a
+// symptom job the diagnosis framing leads and the bare query backs it
+// up; for a procedure job the bare query leads and its core terms
+// back it up. Keeps whichever pass found more sources.
+async function serperGuideGrounding(bareQuery, jobKind) {
+  const attempts = [];
+  if (jobKind === 'symptom') attempts.push(bareQuery + ' causes diagnose');
+  attempts.push(bareQuery);
+  if (jobKind !== 'symptom') {
+    const simple = coreTerms(bareQuery).join(' ');
+    if (simple && simple !== bareQuery) attempts.push(simple);
+  }
+  let best = null;
+  for (const q of attempts.slice(0, 2)) {
+    let r = null;
+    try { r = await serperResearch(q); }
+    catch (e) { console.warn('Serper guide research failed for "' + q + '":', e.message); }
+    if (r && (!best || r.urls.length > best.urls.length)) best = r;
+    if (best && best.urls.length >= 3) break;
+  }
+  return best;
+}
+
+async function fetchGrounding(vehicle, job, opts) {
+  const options = opts || {};
   const query = (vehicle ? vehicle + ' ' : '') + job;
+  const bareQuery = (((options.bareVehicle || vehicle || '') + ' ' + job)).trim();
   let debug = '';
-  // Primary: the web-search model researches the question itself.
+  // Primary: Serper (Google results + page text) on the bare query —
+  // the same words a person types, no engine/trim. Any Serper failure
+  // or empty result falls through to the web-search research below;
+  // it never fails the guide.
+  if (SERPER_API_KEY) {
+    try {
+      const serper = await serperGuideGrounding(bareQuery, options.jobKind || 'procedure');
+      if (serper) {
+        lastGroundingDebug = 'serper ok (' + serper.urls.length + ' urls)';
+        return serper;
+      }
+      debug = 'serper: empty';
+    } catch (err) {
+      debug = 'serper failed: ' + String((err && err.message) || err).slice(0, 160);
+      console.warn('Serper grounding failed, trying web-search research:', err.message);
+    }
+  }
+  // Fallback: the web-search model researches the question itself.
   try {
     const research = await searchResearch(query);
     if (research) {
+      const prefix = debug ? debug + ' | ' : '';
       if (research.urls.length >= 3) {
-        lastGroundingDebug = 'websearch ok (' + research.urls.length + ' urls)';
+        lastGroundingDebug = prefix + 'websearch ok (' + research.urls.length + ' urls)';
         return research;
       }
       // Thin research (fewer than 3 sources): retry ONCE with the bare
@@ -775,17 +950,17 @@ async function fetchGrounding(vehicle, job) {
         if (simple && simple !== query) {
           const retry = await searchResearch(simple);
           if (retry && retry.urls.length > research.urls.length) {
-            lastGroundingDebug = 'websearch ok (' + retry.urls.length + ' urls, simplified retry)';
+            lastGroundingDebug = prefix + 'websearch ok (' + retry.urls.length + ' urls, simplified retry)';
             return retry;
           }
         }
       } catch (e) { /* keep the first research result */ }
-      lastGroundingDebug = 'websearch ok (' + research.urls.length + ' urls)';
+      lastGroundingDebug = prefix + 'websearch ok (' + research.urls.length + ' urls)';
       return research;
     }
-    debug = 'websearch: empty';
+    debug = (debug ? debug + ' | ' : '') + 'websearch: empty';
   } catch (err) {
-    debug = 'websearch failed: ' + String((err && err.message) || err).slice(0, 220);
+    debug = (debug ? debug + ' | ' : '') + 'websearch failed: ' + String((err && err.message) || err).slice(0, 220);
     console.warn('Web-search grounding failed, trying scraping:', err.message);
   }
   // Fallback: scrape search results and read the top pages.
@@ -984,7 +1159,10 @@ app.post('/api/step-by-step', async (req, res) => {
 
   const vehicle = [year, make, model, engine].filter(Boolean).join(' ');
   const jobKind = classifyJobKind(job);
-  const grounding = await fetchGrounding(vehicle, job);
+  // Serper research uses the bare vehicle (year/make/model, no
+  // engine/trim) so its query matches what a person types into Google.
+  const bareVehicle = [year, make, model].filter(Boolean).join(' ');
+  const grounding = await fetchGrounding(vehicle, job, { bareVehicle, jobKind });
   const prompt = [
     'You are a repair guide for DIY mechanics. Write a step-by-step guide',
     vehicle
@@ -1083,6 +1261,31 @@ app.post('/api/step-by-step', async (req, res) => {
         console.warn('Symptom-guide regeneration failed, keeping the first guide:', e.message);
       }
     }
+    // Deflection gate: the guide's first steps send the reader to a
+    // dealership, a service manual, or a subscription service instead
+    // of telling them how to do the job (or its tools are empty of
+    // specifics the research provides). Regenerate ONCE with the
+    // hands-on instruction; keep the original if the retry fails or
+    // is empty (see deflectionProblem).
+    let deflRegenerated = false;
+    const deflProblem = deflectionProblem(guide, grounding);
+    if (deflProblem) {
+      const deflInstruction = [
+        'IMPORTANT: the first draft of this guide is not usable — it has ' + deflProblem + '.',
+        'FixSeeker readers are DIY mechanics: they need the hands-on procedure',
+        'itself, not a referral. Rewrite the guide from the research above: the',
+        'actual steps in order, the tools with their sizes, and the specs the',
+        'research states. Do NOT tell the reader to contact or visit a',
+        'dealership, to obtain or follow a service manual, or to subscribe to',
+        'a service — write the procedure the research describes.',
+      ].join('\n');
+      try {
+        const retry = await writeGuide(deflInstruction);
+        if (retry.steps.length) { guide = retry; deflRegenerated = true; }
+      } catch (e) {
+        console.warn('Deflection-guide regeneration failed, keeping the first guide:', e.message);
+      }
+    }
     // Quality gate: the research named fastener sizes but the guide's
     // steps use none of them — the generation ignored its own sources
     // and wrote a generic procedure. Regenerate ONCE, calling out the
@@ -1116,7 +1319,7 @@ app.post('/api/step-by-step', async (req, res) => {
     // (an older app build) — a synthetic unique key, so each such call
     // still counts exactly once, as the legacy behavior did.
     recordStepUse(userId, searchKey || ('legacy:' + crypto.randomUUID()));
-    res.json({ steps: guide.steps, tools, notes: guide.notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug + (diyRegenerated ? ' | diyregen' : '') + (regenerated ? ' | regen' : '') });
+    res.json({ steps: guide.steps, tools, notes: guide.notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug + (diyRegenerated ? ' | diyregen' : '') + (deflRegenerated ? ' | deflregen' : '') + (regenerated ? ' | regen' : '') });
   } catch (err) {
     handleAiError(res, err);
   }
