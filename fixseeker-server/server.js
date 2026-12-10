@@ -13,6 +13,15 @@
 // file. Only successful AI calls are counted. Over-cap requests get HTTP 429
 // and OpenAI is never called for them.
 //
+// Step-by-step counting is per DISTINCT SEARCH (changed 2026-12-10): the
+// app sends a normalized searchKey with each request, and the server keeps
+// the month's set of served keys per user. Re-serving a key already in the
+// set is free and never 429s; only a NEW key consumes a use. Requests with
+// no searchKey (older app builds) record a synthetic unique key, so each
+// such call still counts exactly once. Key-based counting started fresh at
+// deploy — the old numeric `steps` counts were raw call counts (re-runs of
+// the same search counted again and again) and were not carried over.
+//
 // Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
 // (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
 // real web results for the exact vehicle + question and feeds the top
@@ -110,9 +119,35 @@ function recordKey(userId, month) {
   return userId + '|' + month;
 }
 
+function stepKeysOf(rec) {
+  return (rec && Array.isArray(rec.stepKeys)) ? rec.stepKeys : [];
+}
+
 function getCounts(userId) {
   const rec = usage[recordKey(userId, monthKey())] || { steps: 0, photos: 0 };
-  return { steps: rec.steps || 0, photos: rec.photos || 0 };
+  // Step-by-step use is the size of this month's distinct-search key set
+  // (see recordStepUse). The legacy numeric `steps` field stays on the
+  // record but no longer drives the step-by-step cap.
+  return { steps: stepKeysOf(rec).length, photos: rec.photos || 0 };
+}
+
+function hasStepKey(userId, key) {
+  const rec = usage[recordKey(userId, monthKey())];
+  return stepKeysOf(rec).indexOf(key) >= 0;
+}
+
+// Record one successful step-by-step call under its search key. Returns
+// true when the key is new (a use was consumed); a key already in the set
+// is a re-serve of an already-counted search and consumes nothing.
+function recordStepUse(userId, key) {
+  const rk = recordKey(userId, monthKey());
+  const rec = usage[rk] || { steps: 0, photos: 0 };
+  if (!Array.isArray(rec.stepKeys)) rec.stepKeys = [];
+  if (rec.stepKeys.indexOf(key) >= 0) { usage[rk] = rec; return false; }
+  rec.stepKeys.push(key);
+  usage[rk] = rec;
+  saveUsage(usage);
+  return true;
 }
 
 function increment(userId, kind) {
@@ -437,6 +472,24 @@ async function fetchGrounding(vehicle, job) {
   try {
     const research = await searchResearch(query);
     if (research) {
+      if (research.urls.length >= 3) {
+        lastGroundingDebug = 'websearch ok (' + research.urls.length + ' urls)';
+        return research;
+      }
+      // Thin research (fewer than 3 sources): retry ONCE with the bare
+      // query reduced to its core terms — the full job text the app
+      // sends (framing, scope notes) can dilute the search. Keep
+      // whichever run found more sources.
+      try {
+        const simple = coreTerms(query).join(' ');
+        if (simple && simple !== query) {
+          const retry = await searchResearch(simple);
+          if (retry && retry.urls.length > research.urls.length) {
+            lastGroundingDebug = 'websearch ok (' + retry.urls.length + ' urls, simplified retry)';
+            return retry;
+          }
+        }
+      } catch (e) { /* keep the first research result */ }
       lastGroundingDebug = 'websearch ok (' + research.urls.length + ' urls)';
       return research;
     }
@@ -625,10 +678,18 @@ app.post('/api/step-by-step', async (req, res) => {
   if (make.length > 200 || model.length > 200) return badRequest(res, 'make/model is too long.');
   if (engine && engine.length > 200) return badRequest(res, 'engine is too long.');
 
-  // Cap check first: over-cap users never reach OpenAI.
-  const counts = getCounts(userId);
-  if (counts.steps >= PLANS[plan].steps) {
-    return res.status(429).json({ error: 'limit_reached', remaining: 0 });
+  // Distinct-search counting: the app sends the normalized key of the
+  // search this guide belongs to. A key already served this month is a
+  // re-serve — it is never blocked by the cap and consumes no new use.
+  const searchKey = typeof body.searchKey === 'string' ? body.searchKey.trim().slice(0, 512) : '';
+  const alreadyServed = !!searchKey && hasStepKey(userId, searchKey);
+
+  // Cap check first: over-cap users never reach OpenAI for a NEW search.
+  if (!alreadyServed) {
+    const counts = getCounts(userId);
+    if (counts.steps >= PLANS[plan].steps) {
+      return res.status(429).json({ error: 'limit_reached', remaining: 0 });
+    }
   }
 
   const vehicle = [year, make, model, engine].filter(Boolean).join(' ');
@@ -681,7 +742,11 @@ app.post('/api/step-by-step', async (req, res) => {
     const tools = Array.isArray(result.tools) ? result.tools.map(String).map(scrubNotOnFile) : [];
     const notes = typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '';
     if (!steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
-    increment(userId, 'steps'); // count only successful calls
+    // Count only successful calls, and only once per distinct search:
+    // record the request's search key, or — for a request without one
+    // (an older app build) — a synthetic unique key, so each such call
+    // still counts exactly once, as the legacy behavior did.
+    recordStepUse(userId, searchKey || ('legacy:' + crypto.randomUUID()));
     res.json({ steps, tools, notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug });
   } catch (err) {
     handleAiError(res, err);

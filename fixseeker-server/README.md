@@ -49,6 +49,15 @@ the server still starts, but the AI endpoints answer 503 until it is set.
 - Counts are per user, per calendar month.
 - Only a **successful** AI call counts. A failed call (bad input, OpenAI
   error) does not use up a turn.
+- **Step-by-step counts distinct searches, not calls** (2026-12-10): the
+  app sends a `searchKey` (normalized vehicle + question) with each
+  request, and the server keeps the month's set of served keys per user
+  (`stepKeys` in `usage.json`). Re-serving a key already in the set is
+  free and never 429s; only a new key consumes a use. A request without
+  a `searchKey` (older app build) records a synthetic unique key, so
+  each such call counts once. Key-based counting started fresh at this
+  deploy — the old numeric call counts were not carried over. Photo IDs
+  still count per successful call, exactly as before.
 - When a user is over their cap the server answers **HTTP 429** with
   `{"error":"limit_reached","remaining":0}` and **does not call OpenAI**.
 - Counts live in `usage.json` next to `server.js`. It is gitignored, so it
