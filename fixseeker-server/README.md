@@ -67,6 +67,33 @@ the server still starts, but the AI endpoints answer 503 until it is set.
   the tools list and drops the generic set entries they supersede.
   Sizes are never invented: only sizes stated in the steps are used,
   and guides whose steps name no sizes pass through unchanged.
+- **Guide quality gate** (2026-12-10): tool-size enforcement cannot
+  help when the weak draw is generic all the way down — steps naming
+  no sizes at all even though the grounding research named the real
+  fasteners. After generation, the server compares the fastener sizes
+  in the research with the sizes the guide's steps use; when the
+  research named sizes and the steps use none of them, the guide is
+  regenerated once with those sizes and the research's method called
+  out. The regenerated guide is served when it arrives, otherwise the
+  original is. The gate runs inside the same request, so counting is
+  unchanged — still one use per distinct search. The response's
+  `grounding` debug string gains a `| regen` note when the gate fired.
+- **Symptom jobs get a DIY diagnosis, not a dealer procedure**
+  (2026-12-10): jobs are classified from the job text — symptom markers
+  (stalls, dies, won't start, rough idle, misfire, noise words,
+  leaking, shaking, overheating, warning light, ...) make a symptom
+  job, while an explicit component test ("how to test ...") or a
+  repair verb with its object stays a procedure job. Symptom jobs add
+  a writer-prompt block: most likely causes first, ordered by
+  likelihood, a hands-on owner check per cause, and the concrete specs
+  from the research — and never dealer-only steps (ISTA/dealer
+  diagnostic software, module programming, DME/module software
+  updates, integration levels, immobilizer/CAS procedures) or a
+  module/part replacement before the basic checks. A symptom gate
+  then regenerates the guide once when the first draw still contains
+  dealer-only markers or leads with a part swap; the response's
+  `grounding` debug string gains a `| diyregen` note when it fired.
+  Counting is unchanged — still one use per distinct search.
 - When a user is over their cap the server answers **HTTP 429** with
   `{"error":"limit_reached","remaining":0}` and **does not call OpenAI**.
 - Counts live in `usage.json` next to `server.js`. It is gitignored, so it

@@ -31,6 +31,40 @@
 // set entries they supersede. Sizes are never invented: only sizes the
 // steps themselves state are used.
 //
+// Guide quality gate (added 2026-12-10): tool-size enforcement cannot
+// help when the weak draw is generic all the way down — steps that name
+// no sizes at all (a generic splash-guard method) even though the
+// grounding research for the same job named the real fasteners. After
+// generation, the fastener sizes in the research are compared with the
+// sizes the guide's steps actually use; when the research named sizes
+// and the steps use NONE of them, the guide is regenerated ONCE with
+// an instruction to write the procedure using those fasteners and the
+// research's method for this model year. The regenerated guide is
+// used when it arrives; otherwise the original is served. The whole
+// gate runs inside the one request, so counting is unaffected: still
+// exactly one use per distinct search.
+//
+// Symptom gate (added 2026-12-10): FixSeeker is for DIY mechanics, but a
+// symptom job ("car stalls after start up") can draw a dealer TSB
+// procedure — ISTA/D scans, module part numbers, a DME software update
+// to an integration level — that an owner cannot use, while the same
+// question answered for a home mechanic is a diagnosis: likely causes
+// ranked, hands-on checks, concrete specs. Jobs are classified
+// server-side from the job text (classifyJobKind): symptom markers
+// (stalls, dies, won't start, rough idle, misfire, noise words, leaking,
+// shaking, overheating, warning light, ...) make a job a SYMPTOM job,
+// while an explicit component test ("how to test ...") or a repair
+// verb with its object ("replace ...") stays a PROCEDURE job. Symptom
+// jobs get a DIY-diagnosis
+// block in the writer prompt, and after generation a symptom gate
+// regenerates the guide ONCE when it contains dealer-only markers
+// (ISTA, integration level, module software update, immobilizer/CAS)
+// or leads with a module/part replacement before any basic check.
+// Same pattern as the size gate: one regeneration inside the same
+// request, the regenerated guide is served when it arrives, counting
+// is unaffected — still exactly one use per distinct search. The
+// grounding debug string gains a "| diyregen" note when it fired.
+//
 // Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
 // (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
 // real web results for the exact vehicle + question and feeds the top
@@ -327,6 +361,128 @@ function enforceToolSizes(steps, tools) {
     return !minedFamilies.has(genericSetFamily(t));
   });
   return mined.concat(kept);
+}
+
+// ----------------------------------------------------- quality gate ----
+// The other weak-draw failure mode: the guide is generic all the way
+// down — its steps name no fastener sizes at all — even though the
+// grounding research for the same job named the real ones. When the
+// research named fastener sizes and the generated steps use NONE of
+// them, the caller regenerates the guide once with those sizes called
+// out (see the step-by-step handler). Sizes are compared with the same
+// normalized tokens sizeTokensIn produces ("7mm", "t15", "1/4in").
+
+// A normalized size token in the form a mechanic would write it.
+function readableSizeToken(tok) {
+  if (tok.charAt(0) === 't') return 'T' + tok.slice(1);
+  if (tok.endsWith('mm')) return tok.slice(0, -2) + ' mm';
+  if (tok.endsWith('in')) return tok.slice(0, -2) + ' inch';
+  return tok;
+}
+
+// The research's fastener-size tokens, when the gate applies: the
+// research named at least one size and the guide's steps use none of
+// them. Returns null when the gate does not apply (no research, the
+// research named no sizes, or the steps already use one of them).
+function missingResearchSizes(grounding, steps) {
+  if (!grounding || !grounding.text) return null;
+  const researchTokens = sizeTokensIn(grounding.text);
+  if (!researchTokens.size) return null;
+  const stepTokens = sizeTokensIn((steps || []).join(' '));
+  for (const tok of researchTokens) {
+    if (stepTokens.has(tok)) return null;
+  }
+  return [...researchTokens];
+}
+
+// ----------------------------------------------------- symptom gate ----
+// A symptom job ("car stalls after start up") needs a DIY diagnosis,
+// not a dealer TSB procedure. The classifier is deliberately simple
+// (see classifyJobKind): an explicit component test ("how to test
+// ...") is a procedure; a strong drivability symptom is a symptom; a
+// repair verb with its object is a procedure; any other symptom
+// marker is a symptom; everything else is a procedure.
+const SYMPTOM_MARKERS = [
+  /\bstall(s|ed|ing)?\b/i, /\bdie(s|d)?\b/i, /\bdying\b/i, /\bcuts? out\b/i,
+  /\bshuts? off\b/i, /\bturns? off\b/i, /\bwon'?t (start|run|idle|crank)\b/i,
+  /\bwill not start\b/i, /\bno[-\s]?start\b/i, /\bnot starting\b/i,
+  /\bno crank\b/i, /\bhard (to )?start/i, /\blong crank\b/i,
+  /\brough (idle|running)\b/i, /\bruns rough\b/i, /\bsurging\b/i,
+  /\bhesitat\w*\b/i, /\bmisfir\w*\b/i, /\bshak\w*\b/i, /\bvibrat\w*\b/i,
+  /\bjerking\b/i, /\bbogging\b/i, /\blosing power\b/i, /\bno power\b/i,
+  /\bnoise\b/i, /\bsqueal\w*\b/i, /\bgrind\w*\b/i, /\bclicking\b/i,
+  /\bknock\w*\b/i, /\bticking\b/i, /\bwhin\w*\b/i, /\brattl\w*\b/i,
+  /\bhumming\b/i, /\bsqueak\w*\b/i, /\bleak\w*\b/i, /\boverheat\w*\b/i,
+  /\brunning hot\b/i, /\bwarning light\b/i, /\bcheck engine\b/i,
+  /\blight (is |stays )?on\b/i, /\bsmok\w*\b/i, /\bburning smell\b/i,
+];
+
+// Drivability symptoms strong enough to outrank a repair verb: a job
+// naming one of these is a diagnosis even if it also says "replace".
+const STRONG_SYMPTOM_MARKERS = [
+  /\bstall(s|ed|ing)?\b/i, /\bdie(s|d)?\b/i, /\bdying\b/i, /\bcuts? out\b/i,
+  /\bshuts? off\b/i, /\bwon'?t (start|run|idle|crank)\b/i,
+  /\bwill not start\b/i, /\bno[-\s]?start\b/i, /\bnot starting\b/i,
+  /\brough (idle|running)\b/i, /\bruns rough\b/i, /\bhesitat\w*\b/i,
+  /\bmisfir\w*\b/i, /\boverheat\w*\b/i,
+];
+
+function classifyJobKind(job) {
+  const text = String(job || '');
+  // An explicit component test is a procedure even when its framing
+  // mentions a symptom ("how to test the MAF for a stall").
+  if (/\bhow to test\b/i.test(text)) return 'procedure';
+  if (STRONG_SYMPTOM_MARKERS.some((re) => re.test(text))) return 'symptom';
+  // A repair verb with its object ("replace leaking valve cover
+  // gasket") is a procedure even though a symptom word appears.
+  if (/\b(replace|install|remove|change|swap|rebuild|adjust|bleed|flush)\b/i.test(text)) return 'procedure';
+  if (SYMPTOM_MARKERS.some((re) => re.test(text))) return 'symptom';
+  return 'procedure';
+}
+
+// Content a DIY guide must never be built on: dealer diagnostic
+// software and procedures only a dealer can run.
+const DEALER_ONLY_MARKERS = [
+  /\bISTA\b/i,
+  /integration level/i,
+  /\bsoftware update\b/i,
+  /module programming/i,
+  /program(ming)? (a |the )?(module|dme|ecu|control unit)\b/i,
+  /\bimmobilizer\b/i,
+  /\bCAS\b/,
+  /dealer(-|\s)?only/i,
+  /\bdealership\b/i,
+];
+
+const BASIC_CHECK_WORDS =
+  /\b(inspect|check|test|scan|unplug|disconnect|look|listen|measure|clean|examine|verify|wiggle|observe|watch)\b/i;
+
+// True when one of the first two steps swaps a module or part and no
+// hands-on check comes before the swap (in an earlier step, or earlier
+// in the same step — "inspect the connector, then replace ..." is a
+// check-first guide and passes).
+function leadsWithReplacement(steps) {
+  const first = (steps || []).slice(0, 2);
+  for (let i = 0; i < first.length; i++) {
+    const m = /\b(replace|install a new|swap in|fit a new)\b/i.exec(first[i]);
+    if (!m) continue;
+    const before = first.slice(0, i).join(' ') + ' ' + first[i].slice(0, m.index);
+    return !BASIC_CHECK_WORDS.test(before);
+  }
+  return false;
+}
+
+// Why a symptom job's guide must be regenerated, or null when it is a
+// usable DIY diagnosis: it contains dealer-only content, or it leads
+// with a module/part replacement before any basic check.
+function symptomGuideProblem(jobKind, guide) {
+  if (jobKind !== 'symptom' || !guide) return null;
+  const text = [...(guide.steps || []), ...(guide.tools || []), guide.notes || ''].join('\n');
+  for (const re of DEALER_ONLY_MARKERS) {
+    if (re.test(text)) return 'dealer-only content (' + re.source + ')';
+  }
+  if (leadsWithReplacement(guide.steps)) return 'leads with a part swap before any basic check';
+  return null;
 }
 
 function requireUserAndPlan(req, res) {
@@ -827,6 +983,7 @@ app.post('/api/step-by-step', async (req, res) => {
   }
 
   const vehicle = [year, make, model, engine].filter(Boolean).join(' ');
+  const jobKind = classifyJobKind(job);
   const grounding = await fetchGrounding(vehicle, job);
   const prompt = [
     'You are a repair guide for DIY mechanics. Write a step-by-step guide',
@@ -845,6 +1002,7 @@ app.post('/api/step-by-step', async (req, res) => {
     'Rules:',
     '1. Numbered steps only, specific to this exact ' + (vehicle ? 'vehicle and job' : 'procedure') + '. No generic',
     '   filler, no owner or forum comments dressed up as steps, no unrelated info.',
+    '   Name the fastener sizes and types (socket sizes, Torx sizes) in the steps wherever the sources above give them.',
     '2. List the exact tools for this job' + (vehicle ? ' on this vehicle' : '') + ', with socket and wrench',
     '   sizes where they apply. Never list generic tools.',
     '3. Give torque values and specs ONLY when a source above states them for',
@@ -862,30 +1020,103 @@ app.post('/api/step-by-step', async (req, res) => {
     '   from a bad one, as the sources give them. Do not swap in a simpler check',
     '   that cannot detect the fault being tested for, and never present such a',
     '   check as ruling the fault out: state what it can and cannot detect.',
+    ...(jobKind === 'symptom' ? [
+      '',
+      'This job is a SYMPTOM, not a named repair. Write a DIY diagnosis:',
+      '6. Most likely causes first, ordered by likelihood for this exact',
+      '   vehicle. For each cause, give a hands-on check an owner can do with',
+      '   basic hand tools or a consumer scan tool — unplug-and-see tests,',
+      '   visual and hose inspections, cleaning, listening. Checks before parts.',
+      '7. Include the concrete specs the sources give — fuel pressures,',
+      '   voltages, resistances, clearances — so the owner can compare their',
+      '   own readings against good values.',
+      '8. NEVER include dealer-only steps: no ISTA or other dealer diagnostic',
+      '   software, no module programming, no DME or module software updates,',
+      '   no integration levels, no immobilizer/CAS procedures. Never lead',
+      '   with replacing a module or a part before the basic checks.',
+    ] : []),
     '',
     'Reply as JSON only, with exactly these keys:',
     '{ "steps": ["1. ...", "2. ..."], "tools": ["...", "..."], "notes": "short notes, including any torque marked not on file" }',
   ].join('\n');
 
-  try {
+  const writeGuide = async (extraInstruction) => {
     const result = await callOpenAI(
-      [{ role: 'user', content: prompt }],
+      [{ role: 'user', content: extraInstruction ? prompt + '\n\n' + extraInstruction : prompt }],
       TEXT_MODEL
     );
-    const steps = Array.isArray(result.steps) ? result.steps.map(String).map(scrubNotOnFile) : [];
-    const rawTools = Array.isArray(result.tools) ? result.tools.map(String).map(scrubNotOnFile) : [];
+    return {
+      steps: Array.isArray(result.steps) ? result.steps.map(String).map(scrubNotOnFile) : [],
+      tools: Array.isArray(result.tools) ? result.tools.map(String).map(scrubNotOnFile) : [],
+      notes: typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '',
+    };
+  };
+
+  try {
+    let guide = await writeGuide(null);
+    if (!guide.steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
+    // Symptom gate: a symptom job drew a dealer procedure (dealer-only
+    // content, or a part swap before any basic check) instead of a DIY
+    // diagnosis. Regenerate ONCE with the DIY-diagnosis instruction
+    // emphasized; keep the original if the retry fails or is empty
+    // (see symptomGuideProblem).
+    let diyRegenerated = false;
+    const problem = symptomGuideProblem(jobKind, guide);
+    if (problem) {
+      const diyInstruction = [
+        'IMPORTANT: the first draft of this guide is not usable by a home mechanic —',
+        'it has ' + problem + '. FixSeeker is for DIY mechanics working in a',
+        'driveway. Rewrite it as a DIY diagnosis: the most likely causes first,',
+        'ordered by likelihood for this exact vehicle, and for each cause a',
+        'hands-on check the owner can do with basic hand tools or a consumer',
+        'scan tool, including the concrete specs from the research above',
+        '(fuel pressures, voltages, resistances) wherever it gives them.',
+        'Do NOT include dealer-only steps: no ISTA or other dealer diagnostic',
+        'software, no module programming, no DME or module software updates,',
+        'no integration levels, no immobilizer/CAS procedures — and do not',
+        'lead with replacing a module or a part before the basic checks.',
+      ].join('\n');
+      try {
+        const retry = await writeGuide(diyInstruction);
+        if (retry.steps.length) { guide = retry; diyRegenerated = true; }
+      } catch (e) {
+        console.warn('Symptom-guide regeneration failed, keeping the first guide:', e.message);
+      }
+    }
+    // Quality gate: the research named fastener sizes but the guide's
+    // steps use none of them — the generation ignored its own sources
+    // and wrote a generic procedure. Regenerate ONCE, calling out the
+    // sizes and the research's method; keep the original if the retry
+    // fails or comes back empty (see missingResearchSizes).
+    let regenerated = false;
+    const missing = missingResearchSizes(grounding, guide.steps);
+    if (missing) {
+      const regenInstruction = [
+        'IMPORTANT: the first draft of this guide was too generic — it used none of',
+        'the specific fasteners the research above names for this job: ' +
+          missing.map(readableSizeToken).join(', ') + '.',
+        'Rewrite the guide using those specific fasteners and sizes in the steps,',
+        'and follow the method the research describes for this exact vehicle and',
+        'model year — do not substitute a generic method from memory or from a',
+        'different model or generation.',
+      ].join('\n');
+      try {
+        const retry = await writeGuide(regenInstruction);
+        if (retry.steps.length) { guide = retry; regenerated = true; }
+      } catch (e) {
+        console.warn('Guide regeneration failed, keeping the first guide:', e.message);
+      }
+    }
     // A weak generation can return generic set names for tools while
     // its own steps name the sizes — enforce the mined sizes here so
     // every client of this endpoint gets them (see enforceToolSizes).
-    const tools = enforceToolSizes(steps, rawTools);
-    const notes = typeof result.notes === 'string' ? scrubNotOnFile(result.notes) : '';
-    if (!steps.length) throw Object.assign(new Error('OpenAI returned no steps.'), { status: 502, code: 'ai_bad_response' });
+    const tools = enforceToolSizes(guide.steps, guide.tools);
     // Count only successful calls, and only once per distinct search:
     // record the request's search key, or — for a request without one
     // (an older app build) — a synthetic unique key, so each such call
     // still counts exactly once, as the legacy behavior did.
     recordStepUse(userId, searchKey || ('legacy:' + crypto.randomUUID()));
-    res.json({ steps, tools, notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug });
+    res.json({ steps: guide.steps, tools, notes: guide.notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug + (diyRegenerated ? ' | diyregen' : '') + (regenerated ? ' | regen' : '') });
   } catch (err) {
     handleAiError(res, err);
   }
