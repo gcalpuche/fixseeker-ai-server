@@ -106,6 +106,26 @@
 // note when it merged. Counting is unaffected, as with every gate:
 // still exactly one use per distinct search.
 //
+// Video order mirrors Google's page (added 2026-12-10): the app's
+// video list came solely from Serper's /videos endpoint, whose
+// ranking is YouTube-style (accumulated views) — for "2025 Cadillac
+// Escalade fog light replacement" it led with a 2015–2020 video,
+// while google.com's results page puts the exact-year 2025 video
+// first in its video block, and the user compares against google.com.
+// Serper's /search response carries that block as a `videos` array
+// in page order, so the video path now takes the block first, in
+// that order, and fills the remaining slots (10 total, as before)
+// from /videos in its order, skipping URLs already present. No block
+// — or a failed block call — falls back to /videos alone, exactly as
+// before; if /videos itself fails while a block exists, the block is
+// served rather than an error. The merged list is what the 10-minute
+// cache stores. Video results also keep the info Google shows:
+// channel, duration, publish date, and thumbnail pass through when
+// the provider supplies them (`datePublished` or `date`; `imageUrl`,
+// `image`, or `thumbnail`) — the app does not display them yet, but
+// the API no longer discards them. Web results and the guide
+// research path are unchanged.
+//
 // Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
 // (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
 // real web results for the exact vehicle + question and feeds the top
@@ -1121,13 +1141,11 @@ app.get('/api/usage', (req, res) => {
 const SERPER_API_KEY = process.env.SERPER_API_KEY || '';
 const searchCache = new Map(); // "type|query" -> { at, results }
 
-async function serperSearch(query, type) {
-  const cacheKey = type + '|' + query;
-  const hit = searchCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.results;
-  const endpoint = type === 'video'
-    ? 'https://google.serper.dev/videos'
-    : 'https://google.serper.dev/search';
+// One Serper call, returning the parsed response. Throws the shaped
+// errors /api/search has always surfaced: 502 search_error when the
+// provider does not answer in time, 429 search_quota when it reports
+// quota trouble, otherwise 502 search_error with its message.
+async function serperFetch(endpoint, query) {
   let resp;
   let data;
   try {
@@ -1148,21 +1166,95 @@ async function serperSearch(query, type) {
     const quota = resp.status === 429 || /credit|quota|balance/i.test(String(msg));
     throw Object.assign(new Error(String(msg)), { status: quota ? 429 : 502, code: quota ? 'search_quota' : 'search_error' });
   }
-  const items = type === 'video'
-    ? (Array.isArray(data.videos) ? data.videos : [])
-    : (Array.isArray(data.organic) ? data.organic : []);
-  let results = items
-    .map(it => {
-      const url = String(it.link || '');
-      let source = '';
-      try { source = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { /* keep '' */ }
-      return { title: String(it.title || ''), url, snippet: String(it.snippet || ''), source };
-    })
-    .filter(r => /^https?:\/\//.test(r.url) && !GROUNDING_BANNED.some(d => r.url.includes(d)));
-  if (type === 'video') {
-    // Only real YouTube watch pages — a channel or playlist is not a fix.
-    results = results.filter(r => /youtube\.com\/watch/.test(r.url) || /youtu\.be\//.test(r.url));
+  return data;
+}
+
+function mapSerperResult(it) {
+  const url = String(it.link || '');
+  let source = '';
+  try { source = new URL(url).hostname.replace(/^www\./, ''); } catch (e) { /* keep '' */ }
+  return { title: String(it.title || ''), url, snippet: String(it.snippet || ''), source };
+}
+
+// Video items carry more than the web mapping keeps — the channel,
+// the duration, the publish date, and a thumbnail, the info Google
+// shows next to each video. Pass them through when the provider
+// supplies them (its items name the date `datePublished` or `date`,
+// and the image `imageUrl`, `image`, or `thumbnail`) so a later app
+// build can display them with no further server change. Fields the
+// provider did not supply stay absent.
+function mapSerperVideo(it) {
+  const r = mapSerperResult(it);
+  const pick = (...vals) => {
+    for (const v of vals) {
+      if (v != null && String(v).trim()) return String(v).trim();
+    }
+    return '';
+  };
+  const channel = pick(it.channel);
+  if (channel) r.channel = channel;
+  const duration = pick(it.duration);
+  if (duration) r.duration = duration;
+  const date = pick(it.datePublished, it.date);
+  if (date) r.date = date;
+  const thumbnail = pick(it.imageUrl, it.image, it.thumbnail);
+  if (thumbnail) r.thumbnail = thumbnail;
+  return r;
+}
+
+function keepSearchResult(r) {
+  return /^https?:\/\//.test(r.url) && !GROUNDING_BANNED.some(d => r.url.includes(d));
+}
+
+function keepVideoResult(r) {
+  // Only real YouTube watch pages — a channel or playlist is not a fix.
+  return keepSearchResult(r) && (/youtube\.com\/watch/.test(r.url) || /youtu\.be\//.test(r.url));
+}
+
+// The video block on Google's own results page, in page order:
+// Serper's /search response carries it as a `videos` array for
+// video-rich queries. Best-effort — any failure, or no block in the
+// response, yields [] and the caller uses the /videos endpoint
+// alone, exactly as it did before this existed.
+async function serperPageVideoBlock(query) {
+  try {
+    const data = await serperFetch('https://google.serper.dev/search', query);
+    const items = Array.isArray(data.videos) ? data.videos : [];
+    return items.map(mapSerperVideo).filter(keepVideoResult);
+  } catch (e) {
+    console.warn('Serper page video block failed for "' + query + '":', e.message);
+    return [];
   }
+}
+
+async function serperSearch(query, type) {
+  const cacheKey = type + '|' + query;
+  const hit = searchCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.results;
+  if (type !== 'video') {
+    const data = await serperFetch('https://google.serper.dev/search', query);
+    const items = Array.isArray(data.organic) ? data.organic : [];
+    const results = items.map(mapSerperResult).filter(keepSearchResult);
+    searchCache.set(cacheKey, { at: Date.now(), results });
+    return results;
+  }
+  // Video: Google's page order leads (see the header note). The
+  // /search video block reflects the block on Google's results page;
+  // the /videos endpoint ranks YouTube-style, by accumulated views.
+  // Block first, in its order; remaining slots (10 total, as before)
+  // filled from /videos in its order, skipping URLs already present.
+  const head = await serperPageVideoBlock(query);
+  let tail = [];
+  try {
+    const data = await serperFetch('https://google.serper.dev/videos', query);
+    const items = Array.isArray(data.videos) ? data.videos : [];
+    tail = items.map(mapSerperVideo).filter(keepVideoResult);
+  } catch (e) {
+    if (!head.length) throw e;
+    console.warn('Serper /videos failed for "' + query + '", serving the page block only:', e.message);
+  }
+  const seen = new Set(head.map(r => r.url));
+  const results = head.concat(tail.filter(r => !seen.has(r.url))).slice(0, 10);
   searchCache.set(cacheKey, { at: Date.now(), results });
   return results;
 }

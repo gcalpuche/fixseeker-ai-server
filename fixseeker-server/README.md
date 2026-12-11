@@ -136,6 +136,21 @@ the server still starts, but the AI endpoints answer 503 until it is set.
   total); a failed or fruitless top-up changes nothing. The
   `grounding` debug string gains a `| sizetopup` note when it merged.
   Counting is unchanged — still one use per distinct search.
+- **Video results mirror Google's page order** (2026-12-10):
+  `/api/search` with `type: "video"` used to come solely from
+  Serper's `/videos` endpoint, whose ranking is YouTube-style
+  (accumulated views) — for the 2025 Escalade fog-light query it led
+  with a 2015–2020 video, while google.com's results page puts the
+  exact-year 2025 video first in its video block. Serper's `/search`
+  response carries that block as a `videos` array in page order, so
+  the video path now takes the block first, in that order, and fills
+  the remaining slots (10 total, as before) from `/videos` in its
+  order, skipping URLs already present. No block — or a failed block
+  call — falls back to `/videos` alone, exactly as before; the
+  merged list is what the 10-minute cache stores. Video results also
+  keep the info Google shows: `channel`, `duration`, `date`, and
+  `thumbnail` pass through when the provider supplies them (the app
+  does not display them yet). Web results are unchanged.
 - When a user is over their cap the server answers **HTTP 429** with
   `{"error":"limit_reached","remaining":0}` and **does not call OpenAI**.
 - Counts live in `usage.json` next to `server.js`. It is gitignored, so it
