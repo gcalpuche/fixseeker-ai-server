@@ -121,6 +121,21 @@ the server still starts, but the AI endpoints answer 503 until it is set.
   reference, and an early directive to replace a control module tied
   to a part number. Counting is unchanged throughout — any
   regeneration still counts exactly one use per distinct search.
+- **Fastener-size top-up for size-less research** (2026-12-10): one
+  gap survived the research rebuild — a draw whose research names no
+  fastener sizes at all (the Escalade fog-light job grounded fine and
+  produced a real procedure, but none of its pages listed the
+  T15 / 7 mm / 10 mm fasteners, so the tools still read "specific
+  sizes not on file" and neither the size gate nor tool-size
+  enforcement had anything to work with). After the research is
+  assembled — whichever path produced it — if it contains no
+  fastener-size tokens, the server runs one extra Serper query aimed
+  at the sizes ("… bolt size socket size"), reads the top pages, and
+  merges any size-bearing material into the research the writer sees.
+  At most one top-up per guide (at most 3 Serper calls per guide in
+  total); a failed or fruitless top-up changes nothing. The
+  `grounding` debug string gains a `| sizetopup` note when it merged.
+  Counting is unchanged — still one use per distinct search.
 - When a user is over their cap the server answers **HTTP 429** with
   `{"error":"limit_reached","remaining":0}` and **does not call OpenAI**.
 - Counts live in `usage.json` next to `server.js`. It is gitignored, so it

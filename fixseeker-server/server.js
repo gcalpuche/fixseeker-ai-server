@@ -88,6 +88,24 @@
 // and an early directive to replace a control module tied to a part
 // number (the EKPS draw that slipped through carried both).
 //
+// Fastener-size top-up (added 2026-12-10): one gap survived the
+// research rebuild — a draw whose research names no fastener sizes at
+// all. The Escalade fog-light job grounded "serper ok (5 urls)" with
+// a real hands-on procedure, yet its tools still read "Socket wrench
+// (specific sizes not on file)": none of the fetched pages listed the
+// T15 / 7 mm / 10 mm fasteners an earlier draw had found, the size
+// gate had no research sizes to compare against, and enforceToolSizes
+// had no step sizes to mine. After the research is assembled —
+// whichever path produced it — if it contains no fastener-size
+// tokens, ONE extra Serper query aimed at the sizes ("<bare query>
+// bolt size socket size") is run and any size-bearing material is
+// merged into the research the writer, the size gate, and
+// enforceToolSizes see. At most one top-up per guide (at most 3
+// Serper calls per guide in total); a failed or fruitless top-up
+// changes nothing. The grounding debug string gains a "| sizetopup"
+// note when it merged. Counting is unaffected, as with every gate:
+// still exactly one use per distinct search.
+//
 // Upgrade 2026-12-04 (Gian's go-ahead): written guides use the full gpt-4o
 // (was gpt-4o-mini) and are GROUNDED — before writing, the server looks up
 // real web results for the exact vehicle + question and feeds the top
@@ -910,7 +928,7 @@ async function serperGuideGrounding(bareQuery, jobKind) {
   return best;
 }
 
-async function fetchGrounding(vehicle, job, opts) {
+async function fetchGroundingPaths(vehicle, job, opts) {
   const options = opts || {};
   const query = (vehicle ? vehicle + ' ' : '') + job;
   const bareQuery = (((options.bareVehicle || vehicle || '') + ' ' + job)).trim();
@@ -1002,6 +1020,59 @@ async function fetchGrounding(vehicle, job, opts) {
     lastGroundingDebug = debug + ' | scrape failed: ' + String((err && err.message) || err).slice(0, 160);
     return null;
   }
+}
+
+// ------------------------------------------------- fastener-size top-up ----
+// The gap every gate above leaves open (found live 2026-12-10): the
+// research itself names NO fastener sizes. The Escalade fog-light job
+// grounded "serper ok (5 urls)" and produced a real procedure, but its
+// tools still read "Socket wrench (specific sizes not on file)" —
+// none of the pages the research fetched listed the T15 / 7 mm /
+// 10 mm fasteners another draw of the same job had found. The size
+// gate cannot fire (there are no research sizes to compare against)
+// and enforceToolSizes can only mine sizes the steps name, so nothing
+// downstream can recover sizes the research never contained. When the
+// assembled research — whichever path produced it — carries no
+// fastener-size tokens at all, run ONE more Serper query aimed at the
+// sizes ("<bare query> bolt size socket size"), read its top pages
+// with the same scraping machinery, and merge any size-bearing
+// material into the research before the writer (and therefore the
+// size gate and enforceToolSizes) sees it. Hard caps: at most one
+// top-up per guide, so a guide costs at most 3 Serper calls in total
+// (the research passes above plus this one). A failed or fruitless
+// top-up changes nothing — the guide proceeds exactly as before. The
+// grounding debug string gains a "| sizetopup" note when it merged.
+async function sizeTopUp(grounding, bareQuery) {
+  if (!grounding || !grounding.text) return grounding;
+  if (!SERPER_API_KEY || !bareQuery) return grounding;
+  if (sizeTokensIn(grounding.text).size) return grounding;
+  let extra = null;
+  try {
+    extra = await serperResearch(bareQuery + ' bolt size socket size');
+  } catch (e) {
+    console.warn('Fastener-size top-up failed, keeping the research as-is:', e.message);
+    return grounding;
+  }
+  if (!extra || !sizeTokensIn(extra.text).size) return grounding;
+  const urls = (grounding.urls || []).slice();
+  for (const u of extra.urls) if (!urls.includes(u)) urls.push(u);
+  lastGroundingDebug += ' | sizetopup';
+  console.log('Grounding (size top-up): merged fastener sizes for "' + bareQuery + '"');
+  return {
+    text: grounding.text + '\n\nAdditional research aimed at this job\'s fastener sizes:\n' + extra.text,
+    urls: urls.slice(0, 6),
+  };
+}
+
+// Guide research: whichever path produced the material, the
+// fastener-size top-up gets its one chance to fill a size-less
+// research before the writer sees it.
+async function fetchGrounding(vehicle, job, opts) {
+  const grounding = await fetchGroundingPaths(vehicle, job, opts);
+  if (!grounding) return null;
+  const options = opts || {};
+  const bareQuery = (((options.bareVehicle || vehicle || '') + ' ' + job)).trim();
+  return sizeTopUp(grounding, bareQuery);
 }
 
 // ------------------------------------------------------------- endpoints ----
