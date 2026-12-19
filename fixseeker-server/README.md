@@ -285,6 +285,44 @@ code or in this repo):
 | `SMTP_USER` | The Gmail address the mail is sent from (optional fallback transport) |
 | `SMTP_PASS` | A Gmail **App Password** for that account (requires 2-Step Verification on the account; the normal account password will not work) (optional fallback transport) |
 
+### POST /api/code-description
+
+The written description the Code Lookup page shows under a code's
+standard definition. No purchased code data — the text comes "the
+Google way": Serper is queried with the bare words a person types
+(`"<year> <make> <model> <code> code causes"` and `"<code> code what to
+check"`, vehicle words omitted when empty, engine/trim never included)
+and gpt-4o writes strictly from the returned titles and snippets.
+
+```json
+{
+  "code": "P0171",
+  "year": 2024,
+  "make": "Toyota",
+  "model": "Corolla"
+}
+```
+
+`code` is required; `year`, `make`, and `model` may be empty. Response:
+
+```json
+{
+  "ok": true,
+  "meaning": "The engine is getting too much air or too little fuel on bank 1.",
+  "causes": ["Vacuum leak", "..."],
+  "checks": ["Listen for hissing around the intake hoses", "..."]
+}
+```
+
+- `meaning` is 1–2 plain sentences; `causes` and `checks` carry at
+  most 5 short entries each. Repair costs and prices never appear.
+- On any failure the response is `{"ok": false}` with a suitable
+  status (`400` bad code, `502` research/writing failed, `503` a key
+  is not set) — the app simply shows no description.
+- Not counted against plan caps. Finished answers are cached in
+  memory keyed by code+vehicle for 24 hours, so repeat lookups burn
+  no further Serper/OpenAI credits.
+
 ### Errors
 
 - `400` — missing or bad input (`{"error":"bad_request","message":"..."}`).

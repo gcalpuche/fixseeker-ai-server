@@ -131,6 +131,16 @@
 // real web results for the exact vehicle + question and feeds the top
 // sources to the model, which writes from them. Grounding is best-effort:
 // if the lookup fails, the guide is written ungrounded rather than failing.
+//
+// Code descriptions (added 2026-12-18): POST /api/code-description gives
+// the Code Lookup page a written description under a code's standard
+// definition — meaning, common causes, quick checks. Gian's call: no
+// purchased code data; the text comes "the Google way," through this
+// server's existing Serper + OpenAI path. Serper is queried with the
+// bare words a person types, gpt-4o writes strictly from the returned
+// titles and snippets, costs/prices never appear, and finished answers
+// are cached in memory keyed by code+vehicle so repeat lookups burn no
+// further credits. Not counted against plan caps.
 
 'use strict';
 
@@ -1274,6 +1284,133 @@ app.post('/api/search', async (req, res) => {
     res.json({ query, type, results });
   } catch (err) {
     handleAiError(res, err);
+  }
+});
+
+// -------------------------------------------------- code description ----
+// POST /api/code-description {code, year, make, model} — the written
+// description the Code Lookup page shows under a code's standard
+// definition. Serper is queried with the bare words a person types
+// ("<year> <make> <model> <code> code causes" and "<code> code what to
+// check" — vehicle words omitted when empty, engine/trim never
+// included), and gpt-4o writes strictly from the returned titles and
+// snippets: a 1–2 sentence meaning, up to 5 common causes, up to 5
+// quick checks a DIYer can do. No repair costs or prices anywhere, no
+// invented specs or torque values. Not counted against plan caps —
+// like /api/search it is a plain lookup. Finished answers are cached
+// in memory keyed by code+vehicle, so repeat lookups burn no further
+// Serper/OpenAI credits. The response contract is deliberately simpler
+// than the AI endpoints': {ok:true, meaning, causes, checks} on
+// success, {ok:false} on any failure, so the app just shows nothing
+// extra when a description cannot be produced.
+const codeDescCache = new Map(); // "CODE|year|make|model" -> { at, payload }
+const CODE_DESC_CACHE_MS = 24 * 60 * 60 * 1000;
+const CODE_DESC_CACHE_MAX = 500;
+
+// A dollar amount in the written text breaks Gian's no-repair-costs
+// rule: a price inside the meaning is cut out, and a cause or check
+// line carrying one is dropped whole.
+function scrubCostText(text) {
+  return String(text).replace(/\$\s?\d[\d,]*(?:\.\d{2})?\b/g, '').replace(/\s{2,}/g, ' ').trim();
+}
+function hasCostText(text) {
+  return /\$\s?\d/.test(String(text)) || /\b(costs?|prices?|pricing)\b/i.test(String(text));
+}
+
+async function codeDescResearch(queries) {
+  const seen = new Set();
+  const lines = [];
+  let failures = 0;
+  for (const q of queries) {
+    let results = [];
+    try {
+      results = await serperSearch(q, 'web');
+    } catch (e) {
+      failures++;
+      console.warn('Code-description research failed for "' + q + '":', e.message);
+      continue;
+    }
+    for (const r of results.slice(0, 8)) {
+      if (!r.url || seen.has(r.url)) continue;
+      seen.add(r.url);
+      lines.push('- ' + r.title + (r.snippet ? ' — ' + r.snippet : '') + ' (' + r.source + ')');
+    }
+  }
+  if (failures === queries.length) {
+    throw Object.assign(new Error('Search provider did not answer.'), { status: 502, code: 'search_error' });
+  }
+  return lines.join('\n');
+}
+
+app.post('/api/code-description', async (req, res) => {
+  const fail = status => res.status(status).json({ ok: false });
+  const body = req.body || {};
+  const code = typeof body.code === 'string' ? body.code.trim().toUpperCase() : '';
+  const year = (typeof body.year === 'string' || typeof body.year === 'number') ? String(body.year).trim() : '';
+  const make = typeof body.make === 'string' ? body.make.trim() : '';
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
+  if (!/^[PCBU][0-9A-F]{4}$/.test(code)) return fail(400);
+  if (year.length > 4 || make.length > 60 || model.length > 60) return fail(400);
+  if (!SERPER_API_KEY || !OPENAI_API_KEY) return fail(503);
+
+  const cacheKey = code + '|' + year + '|' + make.toLowerCase() + '|' + model.toLowerCase();
+  const hit = codeDescCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < CODE_DESC_CACHE_MS) return res.json(hit.payload);
+
+  try {
+    const vehicle = [year, make, model].filter(Boolean).join(' ');
+    const queries = [
+      ((vehicle ? vehicle + ' ' : '') + code + ' code causes').trim(),
+      code + ' code what to check',
+    ];
+    const research = await codeDescResearch(queries);
+    if (!research) return fail(502);
+    const written = await callOpenAI([
+      {
+        role: 'system',
+        content: [
+          'You write the short written description FixSeeker shows under a diagnostic',
+          'trouble code\'s standard definition. Write ONLY from the research results',
+          'provided — never from your own knowledge. Return JSON with exactly these',
+          'fields: "meaning" (1–2 plain sentences saying what the code means for this',
+          'vehicle), "causes" (up to 5 short common causes, most common first), and',
+          '"checks" (up to 5 short quick checks a home mechanic can do with basic',
+          'tools, simplest first). Plain DIY language. NEVER mention repair costs,',
+          'prices, or dollar amounts. NEVER invent specifications, torque values, or',
+          'readings the research does not state. If the research does not support a',
+          'field, return an empty string or an empty array for it.',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          'Diagnostic code: ' + code,
+          'Vehicle: ' + (vehicle || 'not specified'),
+          '',
+          'Research results:',
+          research,
+          '',
+          'Write the description as instructed.',
+        ].join('\n'),
+      },
+    ], TEXT_MODEL);
+    const meaning = scrubCostText(typeof written.meaning === 'string' ? written.meaning : '');
+    const cleanList = v => (Array.isArray(v) ? v : [])
+      .map(x => String(x || '').trim())
+      .filter(x => x && !hasCostText(x))
+      .slice(0, 5);
+    const causes = cleanList(written.causes);
+    const checks = cleanList(written.checks);
+    if (!meaning || (!causes.length && !checks.length)) return fail(502);
+    const payload = { ok: true, meaning, causes, checks };
+    if (codeDescCache.size >= CODE_DESC_CACHE_MAX) {
+      codeDescCache.delete(codeDescCache.keys().next().value);
+    }
+    codeDescCache.set(cacheKey, { at: Date.now(), payload });
+    return res.json(payload);
+  } catch (err) {
+    console.warn('Code description failed for "' + code + '":', err && err.message);
+    return fail(err && err.status ? err.status : 502);
   }
 });
 
