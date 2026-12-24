@@ -199,9 +199,11 @@ Besides the guide's own web research, the handler also runs the same
 two torque queries `/api/torque-specs` uses (`"<year> <make> <model>
 <job> torque specs"` and `"... torque specifications"` — bare vehicle
 only, engine/trim never included) and appends the numbered results to
-the prompt as a labeled "Torque sources for this job" block. The fetch
-is best-effort: if it fails or returns nothing, the guide generates
-exactly as before.
+the prompt as a labeled "Torque sources for this job" block. That
+research reads the top results' page text as well as their snippets
+(see `/api/torque-specs` below), so the block carries the values the
+pages' spec charts state. The fetch is best-effort: if it fails or
+returns nothing, the guide generates exactly as before.
 
 The prompt tells the AI to include a torque value in a step when a
 source in the prompt — the web research or the Torque sources block —
@@ -363,12 +365,26 @@ data). Serper is queried with the bare words a person types
 (`"<year> <make> <model> <job> torque specs"` and `"<year> <make>
 <model> <job> torque specifications"`, vehicle words omitted when
 empty, engine/trim never included) and gpt-4o extracts ONLY the
-torque specifications the returned titles and snippets actually
-state — each fastener or item, its value with the units the source
-gives, and any tightening sequence or torque-plus-angle note the
-source states. Every spec is attributed to one numbered research
-result, and the server maps that number back to the result's real
-title and URL, so a spec never carries an invented source.
+torque specifications the returned titles, snippets and page text
+actually state — each fastener or item, its value with the units
+the source gives, and any tightening sequence or torque-plus-angle
+note the source states. Every spec is attributed to one numbered
+research result, and the server maps that number back to the
+result's real title and URL, so a spec never carries an invented
+source.
+
+The research reads the top results' pages, not only their
+snippets: a spec chart lives in the page body, and a snippet rarely
+states more than a value or two. The first 4 fetchable results
+(Google order; video pages and PDFs skipped) are fetched in
+parallel with a 6-second timeout each, and only each page's
+torque-bearing lines — chart rows and sentences that state a
+value — are kept (at most 2,500 characters per page, 10,000 in
+total) and appended to that same numbered result's research
+entry, so a value read from a page is still attributed to that
+page. A page that fails to load, times out, or is blocked simply
+leaves its result snippet-only; page reading never fails the
+lookup.
 
 ```json
 {

@@ -1432,8 +1432,11 @@ app.post('/api/code-description', async (req, res) => {
 // <job> torque specs" and "<year> <make> <model> <job> torque
 // specifications" — vehicle words omitted when empty, engine/trim
 // never included), and gpt-4o extracts ONLY the torque specifications
-// the returned titles and snippets actually state: each fastener or
-// item, its value with the units the source gives, and any tightening
+// the returned titles, snippets and page text actually state — the
+// top results' pages are read as well as their snippets, because a
+// spec chart lives in the page body, not the snippet. Each fastener
+// or item, its value with the units the source gives, and any
+// tightening
 // sequence or torque-plus-angle note the source states. The model
 // attributes every spec to one numbered research result, and the
 // server maps that number back to the result's real title and URL,
@@ -1453,6 +1456,63 @@ app.post('/api/code-description', async (req, res) => {
 const torqueCache = new Map(); // "year|make|model|job" -> { at, payload }
 const TORQUE_CACHE_MS = 24 * 60 * 60 * 1000;
 const TORQUE_CACHE_MAX = 500;
+
+// --- Torque page-text extraction -------------------------------------
+// The values on a torque page live in its tables and prose, not in
+// the search snippet, so this filter decides whether a spec is found
+// at all. It depends only on decodeEntities (above) so it can be
+// exercised offline against a saved page.
+
+// A line states a torque value when it pairs a number with one of
+// the units sources actually print. A chart that puts the unit in a
+// column header instead is caught by the second pattern: the word
+// "torque" alongside a number.
+const TORQUE_VALUE_RE = /\d[\d.,]*\s*(?:ft[-\s]?lbs?|lbs?[-\s]?ft|foot[-\s]?pounds?|in[-\s]?lbs?|inch[-\s]?pounds?|n[·\s]?m|nm\b)/i;
+const TORQUE_WORD_RE = /\btorque\b/i;
+const TORQUE_PAGE_SOURCES = 4;        // results whose pages are read
+const TORQUE_PAGE_TIMEOUT_MS = 6000;  // per page, all fetched in parallel
+const TORQUE_PAGE_PER_PAGE_CHARS = 2500;
+const TORQUE_PAGE_TOTAL_CHARS = 10000;
+
+// HTML -> text lines with the table structure intact: cell ends
+// become spaces and row/block ends become line breaks BEFORE the
+// tags are stripped, so a spec-chart row ("Brake Caliper Bracket
+// Torque Spec  184 ft-lbs") survives as one line with the part name
+// attached to its value. stripTags() cannot be used for this — it
+// collapses all whitespace to single spaces, merging every row of
+// a chart into one unreadable blob.
+function pageTextLines(html) {
+  const text = decodeEntities(String(html)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:tr|li|p|div|h[1-6]|table|thead|tbody|section|article)>/gi, '\n')
+    .replace(/<\/(?:td|th)>/gi, ' ')
+    .replace(/<[^>]+>/g, ' '));
+  return text.split('\n').map(l => l.replace(/\s+/g, ' ').trim()).filter(Boolean);
+}
+
+// The torque-bearing lines of one fetched page, capped at capChars:
+// chart rows and prose sentences that actually state a value. A long
+// prose block is split into sentences first so a spec buried in a
+// paragraph is not lost with the paragraph. Lines are kept whole —
+// a part name never separates from its value — and the cap stops
+// between lines rather than truncating one.
+function torqueLinesFromPage(html, capChars) {
+  const kept = [];
+  let used = 0;
+  for (const rawLine of pageTextLines(html)) {
+    const candidates = rawLine.length > 300 ? rawLine.split(/(?<=[.!?])\s+/) : [rawLine];
+    for (const line of candidates) {
+      if (line.length > 400) continue; // a run-on blob, not a row or sentence
+      if (!TORQUE_VALUE_RE.test(line) && !(TORQUE_WORD_RE.test(line) && /\d/.test(line))) continue;
+      if (used + line.length + 1 > capChars) return kept.join('\n');
+      kept.push(line);
+      used += line.length + 1;
+    }
+  }
+  return kept.join('\n');
+}
 
 async function torqueResearch(queries) {
   const seen = new Set();
@@ -1478,6 +1538,42 @@ async function torqueResearch(queries) {
   if (failures === queries.length) {
     throw Object.assign(new Error('Search provider did not answer.'), { status: 502, code: 'search_error' });
   }
+  // Page text (added 2026-12-23): snippets alone miss most of a spec
+  // chart — the full table lives in the page body, and Google's own
+  // AI answer reads the pages. Read the first fetchable results'
+  // pages too, in Google order, all in parallel through the same
+  // fetcher the guide grounding uses (fetchText, hard timeout), keep
+  // only each page's torque-bearing lines, and append them to that
+  // same numbered source's entry — a value from a page still cites
+  // the page it came from. Video pages carry no readable text and a
+  // PDF is not HTML the fetcher can use, so both are skipped, as in
+  // serperResearch. Any failure — timeout, block, non-HTML — leaves
+  // the source snippet-only; page reading can never fail the lookup.
+  const pageTargets = [];
+  sources.forEach((s, i) => {
+    if (pageTargets.length >= TORQUE_PAGE_SOURCES) return;
+    if (/youtube\.com|youtu\.be/.test(s.url)) return;
+    if (/\.pdf($|\?)/i.test(s.url)) return;
+    pageTargets.push(i);
+  });
+  const pageTexts = await Promise.all(pageTargets.map(async i => {
+    try {
+      const html = await fetchText(sources[i].url, TORQUE_PAGE_TIMEOUT_MS);
+      return torqueLinesFromPage(html, TORQUE_PAGE_PER_PAGE_CHARS);
+    } catch (e) { return ''; }
+  }));
+  let pageBudget = TORQUE_PAGE_TOTAL_CHARS;
+  pageTargets.forEach((sourceIdx, k) => {
+    let text = pageTexts[k];
+    if (!text || pageBudget <= 0) return;
+    if (text.length > pageBudget) {
+      const cut = text.lastIndexOf('\n', pageBudget);
+      text = cut > 0 ? text.slice(0, cut) : '';
+    }
+    if (!text) return;
+    pageBudget -= text.length;
+    lines[sourceIdx] += '\nPage text: ' + text;
+  });
   return { text: lines.join('\n'), sources };
 }
 
