@@ -1484,7 +1484,8 @@ app.post('/api/torque-specs', async (req, res) => {
   const year = (typeof body.year === 'string' || typeof body.year === 'number') ? String(body.year).trim() : '';
   const make = typeof body.make === 'string' ? body.make.trim() : '';
   const model = typeof body.model === 'string' ? body.model.trim() : '';
-  const job = typeof body.job === 'string' ? body.job.trim().replace(/\s+/g, ' ') : '';
+  const jobIn = typeof body.job === 'string' ? body.job : (typeof body.question === 'string' ? body.question : '');
+  const job = jobIn.trim().replace(/\s+/g, ' ');
   if (!job || job.length > 300) return fail(400);
   if (year.length > 4 || make.length > 60 || model.length > 60) return fail(400);
   if (!SERPER_API_KEY || !OPENAI_API_KEY) return fail(503);
