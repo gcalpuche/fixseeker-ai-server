@@ -216,6 +216,21 @@ knowledge — and writes **"not on file"** instead, only when no source
 anywhere in the prompt states a torque for that fastener. It must
 never invent a torque, bolt size, or spec.
 
+The writer does not always weave the values into its steps, so once
+the final guide is settled the server also appends the torque list
+to the guide's `notes` itself. It runs the same lookup
+`/api/torque-specs` uses, through the shared `getTorqueSpecs()`
+helper backed by the same in-memory cache — a guide lookup and a
+Torque-tab lookup for the same vehicle+job share one cached answer
+and burn no extra Serper/OpenAI credits. When the lookup returns
+specs, `notes` gains a written section — "Torque specs for this job
+(from Google results):" followed by one "• <item> — <spec>" line per
+spec, in the list's returned (Google) order — appended even if the
+writer already put some values in the steps. The append is
+best-effort: any failure, or an empty list, returns the guide
+exactly as generated, and it adds no extra plan counting (the
+guide's own use is the only one counted).
+
 ### POST /api/photo-id
 
 ```json

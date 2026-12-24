@@ -1446,7 +1446,10 @@ app.post('/api/code-description', async (req, res) => {
 // itself does no plan counting; the app applies its shared
 // Step-by-Step/Tools allowance before calling. Finished answers are
 // cached in memory keyed by vehicle+job for 24 hours, so repeat
-// lookups burn no further Serper/OpenAI credits.
+// lookups burn no further Serper/OpenAI credits. The lookup itself
+// lives in getTorqueSpecs() below, shared with /api/step-by-step,
+// which appends the same written list to its guides' notes through
+// the same cache.
 const torqueCache = new Map(); // "year|make|model|job" -> { at, payload }
 const TORQUE_CACHE_MS = 24 * 60 * 60 * 1000;
 const TORQUE_CACHE_MAX = 500;
@@ -1478,28 +1481,35 @@ async function torqueResearch(queries) {
   return { text: lines.join('\n'), sources };
 }
 
-app.post('/api/torque-specs', async (req, res) => {
-  const fail = status => res.status(status).json({ ok: false });
-  const body = req.body || {};
-  const year = (typeof body.year === 'string' || typeof body.year === 'number') ? String(body.year).trim() : '';
-  const make = typeof body.make === 'string' ? body.make.trim() : '';
-  const model = typeof body.model === 'string' ? body.model.trim() : '';
-  const jobIn = typeof body.job === 'string' ? body.job : (typeof body.question === 'string' ? body.question : '');
-  const job = jobIn.trim().replace(/\s+/g, ' ');
-  if (!job || job.length > 300) return fail(400);
-  if (year.length > 4 || make.length > 60 || model.length > 60) return fail(400);
-  if (!SERPER_API_KEY || !OPENAI_API_KEY) return fail(503);
+// Shared torque lookup (extracted from the /api/torque-specs handler
+// on 2026-12-23 so /api/step-by-step can append the same written list
+// to its guides): validates and normalizes its inputs exactly as the
+// endpoint always did, serves the shared torqueCache when fresh, and
+// otherwise runs the research + extraction and caches the finished
+// payload. Resolves with the {ok:true, intro, specs} payload; rejects
+// with an error carrying .status (400 bad input, 503 a key is not
+// set, otherwise the upstream error's own status) so each caller maps
+// it to the same outcome the endpoint has always produced. Failures
+// are never cached.
+async function getTorqueSpecs(rawYear, rawMake, rawModel, rawJob) {
+  const year = (typeof rawYear === 'string' || typeof rawYear === 'number') ? String(rawYear).trim() : '';
+  const make = typeof rawMake === 'string' ? rawMake.trim() : '';
+  const model = typeof rawModel === 'string' ? rawModel.trim() : '';
+  const job = typeof rawJob === 'string' ? rawJob.trim().replace(/\s+/g, ' ') : '';
+  if (!job || job.length > 300) throw Object.assign(new Error('job is required and must be 300 characters or fewer.'), { status: 400 });
+  if (year.length > 4 || make.length > 60 || model.length > 60) throw Object.assign(new Error('year/make/model is too long.'), { status: 400 });
+  if (!SERPER_API_KEY || !OPENAI_API_KEY) throw Object.assign(new Error('Search or AI key is not configured.'), { status: 503 });
 
   const cacheKey = year + '|' + make.toLowerCase() + '|' + model.toLowerCase() + '|' + job.toLowerCase();
   const hit = torqueCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < TORQUE_CACHE_MS) return res.json(hit.payload);
+  if (hit && Date.now() - hit.at < TORQUE_CACHE_MS) return hit.payload;
 
   const finish = payload => {
     if (torqueCache.size >= TORQUE_CACHE_MAX) {
       torqueCache.delete(torqueCache.keys().next().value);
     }
     torqueCache.set(cacheKey, { at: Date.now(), payload });
-    return res.json(payload);
+    return payload;
   };
 
   try {
@@ -1564,7 +1574,21 @@ app.post('/api/torque-specs', async (req, res) => {
     const intro = specs.length && !hasCostText(introRaw) ? scrubCostText(introRaw) : '';
     return finish({ ok: true, intro, specs });
   } catch (err) {
-    console.warn('Torque specs failed for "' + job + '":', err && err.message);
+    // Nothing is cached on failure; the caller maps err.status to
+    // its response, exactly as this handler did before the extraction.
+    throw err;
+  }
+}
+
+app.post('/api/torque-specs', async (req, res) => {
+  const fail = status => res.status(status).json({ ok: false });
+  const body = req.body || {};
+  const jobIn = typeof body.job === 'string' ? body.job : (typeof body.question === 'string' ? body.question : '');
+  try {
+    const payload = await getTorqueSpecs(body.year, body.make, body.model, jobIn);
+    return res.json(payload);
+  } catch (err) {
+    console.warn('Torque specs failed for "' + jobIn.trim() + '":', err && err.message);
     return fail(err && err.status ? err.status : 502);
   }
 });
@@ -1806,12 +1830,35 @@ app.post('/api/step-by-step', async (req, res) => {
     // its own steps name the sizes — enforce the mined sizes here so
     // every client of this endpoint gets them (see enforceToolSizes).
     const tools = enforceToolSizes(guide.steps, guide.tools);
+    // Appended torque section (added 2026-12-23): the guide writer,
+    // even with torque sources in its prompt, does not reliably weave
+    // the values into its steps, so the server appends the written
+    // torque list itself — the same list /api/torque-specs returns
+    // for this job, via the shared getTorqueSpecs helper and its
+    // cache, so a guide lookup and a Torque-tab lookup for the same
+    // job share one cached answer and burn no extra Serper/OpenAI
+    // credits. This section is the guarantee, mirroring the torque
+    // section in Google's own AI guide, so it is appended even when
+    // the writer already put some values in the steps. Best-effort:
+    // any failure, or an empty list, returns the guide exactly as
+    // generated. Adds no counting — the guide's use is counted below.
+    let notes = guide.notes;
+    try {
+      const tq = await getTorqueSpecs(year, make, model, job);
+      if (tq && Array.isArray(tq.specs) && tq.specs.length) {
+        notes = (notes ? notes + '\n\n' : '') +
+          'Torque specs for this job (from Google results):' +
+          tq.specs.map(s => '\n• ' + s.item + ' — ' + s.spec).join('');
+      }
+    } catch (e) {
+      console.warn('Guide torque section failed for "' + job + '":', e.message);
+    }
     // Count only successful calls, and only once per distinct search:
     // record the request's search key, or — for a request without one
     // (an older app build) — a synthetic unique key, so each such call
     // still counts exactly once, as the legacy behavior did.
     recordStepUse(userId, searchKey || ('legacy:' + crypto.randomUUID()));
-    res.json({ steps: guide.steps, tools, notes: guide.notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug + (diyRegenerated ? ' | diyregen' : '') + (deflRegenerated ? ' | deflregen' : '') + (regenerated ? ' | regen' : '') });
+    res.json({ steps: guide.steps, tools, notes, sources: grounding ? grounding.urls : [], grounding: lastGroundingDebug + (diyRegenerated ? ' | diyregen' : '') + (deflRegenerated ? ' | deflregen' : '') + (regenerated ? ' | regen' : '') });
   } catch (err) {
     handleAiError(res, err);
   }
