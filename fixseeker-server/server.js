@@ -1521,7 +1521,8 @@ app.post('/api/torque-specs', async (req, res) => {
           'with exactly these fields: "intro" (one short plain sentence naming',
           'the vehicle and job the specs are for, or an empty string) and',
           '"specs" (the torque specifications the research actually states,',
-          'most relevant first, at most 12). Each spec is an object with',
+          'in the order their sources appear in the research results —',
+          'Google\'s order, never re-ranked — at most 12). Each spec is an object with',
           '"item" (the fastener or part, e.g. "Wheel lug nuts"), "spec" (the',
           'torque value with the units the source gives — ft-lb, Nm, or',
           'in-lb — plus any tightening sequence or extra turn, such as',
@@ -1617,6 +1618,26 @@ app.post('/api/step-by-step', async (req, res) => {
   // engine/trim) so its query matches what a person types into Google.
   const bareVehicle = [year, make, model].filter(Boolean).join(' ');
   const grounding = await fetchGrounding(vehicle, job, { bareVehicle, jobKind });
+  // Torque research for the guide (added 2026-12-23): the guide's own
+  // grounding often states no torque values, so a step could only write
+  // "not on file" even when the web states the spec plainly. Run the
+  // same two Serper queries /api/torque-specs runs (bare vehicle + job
+  // — engine/trim never included) and hand the numbered results to the
+  // guide writer as a labeled sources block, so rule 3 below can put
+  // real, sourced torque values into the steps that tighten those
+  // fasteners. Best-effort only: a failure or an empty result leaves
+  // the guide exactly as it generated before this block existed.
+  let torqueText = '';
+  try {
+    const torqueHead = ((bareVehicle ? bareVehicle + ' ' : '') + job.replace(/\s+/g, ' ')).trim();
+    const torqueResult = await torqueResearch([
+      torqueHead + ' torque specs',
+      torqueHead + ' torque specifications',
+    ]);
+    if (torqueResult && torqueResult.text) torqueText = torqueResult.text;
+  } catch (e) {
+    console.warn('Guide torque research failed for "' + job + '":', e.message);
+  }
   const prompt = [
     'You are a repair guide for DIY mechanics. Write a step-by-step guide',
     vehicle
@@ -1631,24 +1652,35 @@ app.post('/api/step-by-step', async (req, res) => {
       grounding.text,
       '',
     ] : []),
+    ...(torqueText ? [
+      'Torque sources for this job — real web results looked up for the',
+      'torque specifications of this exact vehicle and job:',
+      '',
+      torqueText,
+      '',
+    ] : []),
     'Rules:',
     '1. Numbered steps only, specific to this exact ' + (vehicle ? 'vehicle and job' : 'procedure') + '. No generic',
     '   filler, no owner or forum comments dressed up as steps, no unrelated info.',
     '   Name the fastener sizes and types (socket sizes, Torx sizes) in the steps wherever the sources above give them.',
     '2. List the exact tools for this job' + (vehicle ? ' on this vehicle' : '') + ', with socket and wrench',
     '   sizes where they apply. Never list generic tools.',
-    '3. Torque values: when a source above states a torque specification for',
-    '   a fastener or part named in a step, include that value in that step,',
-    '   copied exactly as the source states it — the value and the units as',
-    '   given (ft-lb, Nm, in-lb), with no unit conversion and no rounding.',
-    '   Include a tightening sequence or a torque-plus-angle note in a step',
-    '   only when a source above states it. NEVER state a torque value that',
-    '   does not appear in the sources above — no estimating, no typical',
-    '   values, and nothing from general knowledge. If the sources state no',
-    '   torque for a fastener, write ONLY the words "not on file" and no',
-    '   number at all. Never write a torque value with "not on file" next to',
-    '   it, and never write a number followed by "(not on file)". Never guess',
-    '   or invent a torque, bolt size, or spec.',
+    '3. Torque values: "the sources above" means everything above — the web',
+    '   sources AND the Torque sources block. When a source above states a',
+    '   torque specification for a fastener or part named in a step, include',
+    '   that value in that step, copied exactly as the source states it —',
+    '   the value and the units as given (ft-lb, Nm, in-lb), with no unit',
+    '   conversion and no rounding. When the Torque sources state a value',
+    '   for a fastener or part that a step tightens or installs, that step',
+    '   MUST include the value. Include a tightening sequence or a',
+    '   torque-plus-angle note in a step only when a source above states it.',
+    '   NEVER state a torque value that does not appear in the sources',
+    '   above — no estimating, no typical values, and nothing from general',
+    '   knowledge. If no source anywhere above states a torque for a',
+    '   fastener, write ONLY the words "not on file" and no number at all.',
+    '   Never write a torque value with "not on file" next to it, and never',
+    '   write a number followed by "(not on file)". Never guess or invent a',
+    '   torque, bolt size, or spec.',
     '4. Note safety warnings that matter for this job (battery, hot parts, fuel,',
     '   lifting the vehicle) briefly.',
     '5. If this is a test or diagnosis procedure, lead with the standard test',

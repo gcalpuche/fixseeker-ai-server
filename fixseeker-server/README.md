@@ -195,15 +195,26 @@ Response:
 }
 ```
 
-The prompt tells the AI to include a torque value in a step when the
-web research behind the guide states one for that fastener or part,
-copied exactly as the source states it — value and units as given, no
-unit conversion, no rounding — including a tightening sequence or
-torque-plus-angle note only when the research states it. It must never
-state a torque value the research does not give — no estimating, no
-typical values, nothing from general knowledge — and writes
-**"not on file"** instead. It must never invent a torque, bolt size,
-or spec.
+Besides the guide's own web research, the handler also runs the same
+two torque queries `/api/torque-specs` uses (`"<year> <make> <model>
+<job> torque specs"` and `"... torque specifications"` — bare vehicle
+only, engine/trim never included) and appends the numbered results to
+the prompt as a labeled "Torque sources for this job" block. The fetch
+is best-effort: if it fails or returns nothing, the guide generates
+exactly as before.
+
+The prompt tells the AI to include a torque value in a step when a
+source in the prompt — the web research or the Torque sources block —
+states one for that fastener or part, copied exactly as the source
+states it — value and units as given, no unit conversion, no rounding
+— including a tightening sequence or torque-plus-angle note only when
+a source states it. When the Torque sources state a value for a
+fastener or part a step tightens or installs, that step must include
+the value. It must never state a torque value no source in the prompt
+gives — no estimating, no typical values, nothing from general
+knowledge — and writes **"not on file"** instead, only when no source
+anywhere in the prompt states a torque for that fastener. It must
+never invent a torque, bolt size, or spec.
 
 ### POST /api/photo-id
 
