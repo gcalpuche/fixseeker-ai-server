@@ -141,6 +141,15 @@
 // titles and snippets, costs/prices never appear, and finished answers
 // are cached in memory keyed by code+vehicle so repeat lookups burn no
 // further credits. Not counted against plan caps.
+//
+// Torque specs (added 2026-12-23): POST /api/torque-specs gives the
+// results page a Torque Specs tab — the torque values for the job the
+// user just searched, found the same Google way while MOTOR's licensed
+// data stays out of reach (Gian's design). gpt-4o extracts ONLY the
+// values the returned titles and snippets actually state, each one
+// attributed to the numbered research result it came from so the app
+// can show the source; nothing is invented, and an empty list — never
+// a fabricated spec — is the answer when the research states none.
 
 'use strict';
 
@@ -1414,6 +1423,150 @@ app.post('/api/code-description', async (req, res) => {
   }
 });
 
+// ---------------------------------------------------- torque specs ----
+// POST /api/torque-specs {year, make, model, job} — the Torque Specs
+// tab in the search results: the torque values for the job the user
+// just searched, found "the Google way" while MOTOR's licensed data
+// stays out of reach (added 2026-12-23, Gian's design). Serper is
+// queried with the bare words a person types ("<year> <make> <model>
+// <job> torque specs" and "<year> <make> <model> <job> torque
+// specifications" — vehicle words omitted when empty, engine/trim
+// never included), and gpt-4o extracts ONLY the torque specifications
+// the returned titles and snippets actually state: each fastener or
+// item, its value with the units the source gives, and any tightening
+// sequence or torque-plus-angle note the source states. The model
+// attributes every spec to one numbered research result, and the
+// server maps that number back to the result's real title and URL,
+// so a spec can never carry an invented source. No repair costs or
+// prices anywhere. When the research states no torque values the
+// answer is a successful empty list — never an invented spec. The
+// response contract matches /api/code-description: {ok:true, intro,
+// specs:[{item, spec, sourceTitle, sourceUrl}]} on success,
+// {ok:false} on any failure. Like /api/code-description the endpoint
+// itself does no plan counting; the app applies its shared
+// Step-by-Step/Tools allowance before calling. Finished answers are
+// cached in memory keyed by vehicle+job for 24 hours, so repeat
+// lookups burn no further Serper/OpenAI credits.
+const torqueCache = new Map(); // "year|make|model|job" -> { at, payload }
+const TORQUE_CACHE_MS = 24 * 60 * 60 * 1000;
+const TORQUE_CACHE_MAX = 500;
+
+async function torqueResearch(queries) {
+  const seen = new Set();
+  const sources = [];
+  const lines = [];
+  let failures = 0;
+  for (const q of queries) {
+    let results = [];
+    try {
+      results = await serperSearch(q, 'web');
+    } catch (e) {
+      failures++;
+      console.warn('Torque research failed for "' + q + '":', e.message);
+      continue;
+    }
+    for (const r of results.slice(0, 8)) {
+      if (!r.url || seen.has(r.url)) continue;
+      seen.add(r.url);
+      sources.push({ title: r.title || r.source || '', url: r.url });
+      lines.push('[' + sources.length + '] ' + r.title + (r.snippet ? ' — ' + r.snippet : '') + ' (' + r.source + ')');
+    }
+  }
+  if (failures === queries.length) {
+    throw Object.assign(new Error('Search provider did not answer.'), { status: 502, code: 'search_error' });
+  }
+  return { text: lines.join('\n'), sources };
+}
+
+app.post('/api/torque-specs', async (req, res) => {
+  const fail = status => res.status(status).json({ ok: false });
+  const body = req.body || {};
+  const year = (typeof body.year === 'string' || typeof body.year === 'number') ? String(body.year).trim() : '';
+  const make = typeof body.make === 'string' ? body.make.trim() : '';
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
+  const job = typeof body.job === 'string' ? body.job.trim().replace(/\s+/g, ' ') : '';
+  if (!job || job.length > 300) return fail(400);
+  if (year.length > 4 || make.length > 60 || model.length > 60) return fail(400);
+  if (!SERPER_API_KEY || !OPENAI_API_KEY) return fail(503);
+
+  const cacheKey = year + '|' + make.toLowerCase() + '|' + model.toLowerCase() + '|' + job.toLowerCase();
+  const hit = torqueCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < TORQUE_CACHE_MS) return res.json(hit.payload);
+
+  const finish = payload => {
+    if (torqueCache.size >= TORQUE_CACHE_MAX) {
+      torqueCache.delete(torqueCache.keys().next().value);
+    }
+    torqueCache.set(cacheKey, { at: Date.now(), payload });
+    return res.json(payload);
+  };
+
+  try {
+    const vehicle = [year, make, model].filter(Boolean).join(' ');
+    const head = ((vehicle ? vehicle + ' ' : '') + job).trim();
+    const queries = [
+      head + ' torque specs',
+      head + ' torque specifications',
+    ];
+    const { text: research, sources } = await torqueResearch(queries);
+    if (!research) return finish({ ok: true, intro: '', specs: [] });
+    const written = await callOpenAI([
+      {
+        role: 'system',
+        content: [
+          'You extract the torque specifications FixSeeker shows on its Torque',
+          'Specs tab. Work ONLY from the research results provided — never from',
+          'your own knowledge. Each research result is numbered. Return JSON',
+          'with exactly these fields: "intro" (one short plain sentence naming',
+          'the vehicle and job the specs are for, or an empty string) and',
+          '"specs" (the torque specifications the research actually states,',
+          'most relevant first, at most 12). Each spec is an object with',
+          '"item" (the fastener or part, e.g. "Wheel lug nuts"), "spec" (the',
+          'torque value with the units the source gives — ft-lb, Nm, or',
+          'in-lb — plus any tightening sequence or extra turn, such as',
+          '"+ 90 degrees", when the source states one), and "source" (the',
+          'number of the research result the value came from). NEVER invent,',
+          'convert, round, or combine values: copy each value as its source',
+          'states it. If two sources give different values for the same item,',
+          'list each one with its own source. NEVER mention repair costs,',
+          'prices, or dollar amounts. If the research states no torque',
+          'values, return an empty intro and an empty specs list.',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: [
+          'Vehicle: ' + (vehicle || 'not specified'),
+          'Job: ' + job,
+          '',
+          'Research results:',
+          research,
+          '',
+          'Extract the torque specifications as instructed.',
+        ].join('\n'),
+      },
+    ], TEXT_MODEL);
+    const rawSpecs = Array.isArray(written.specs) ? written.specs : [];
+    const specs = [];
+    for (const s of rawSpecs) {
+      if (!s || typeof s !== 'object') continue;
+      const item = scrubCostText(typeof s.item === 'string' ? s.item : '');
+      const spec = scrubCostText(typeof s.spec === 'string' ? s.spec : '');
+      if (!item || !spec || hasCostText(item) || hasCostText(spec)) continue;
+      const idx = Number(s.source);
+      if (!Number.isInteger(idx) || idx < 1 || idx > sources.length) continue;
+      specs.push({ item, spec, sourceTitle: sources[idx - 1].title, sourceUrl: sources[idx - 1].url });
+      if (specs.length >= 12) break;
+    }
+    const introRaw = typeof written.intro === 'string' ? written.intro : '';
+    const intro = specs.length && !hasCostText(introRaw) ? scrubCostText(introRaw) : '';
+    return finish({ ok: true, intro, specs });
+  } catch (err) {
+    console.warn('Torque specs failed for "' + job + '":', err && err.message);
+    return fail(err && err.status ? err.status : 502);
+  }
+});
+
 // Live step-by-step guide for one vehicle and one job.
 app.post('/api/step-by-step', async (req, res) => {
   const parsed = requireUserAndPlan(req, res);
@@ -1483,12 +1636,18 @@ app.post('/api/step-by-step', async (req, res) => {
     '   Name the fastener sizes and types (socket sizes, Torx sizes) in the steps wherever the sources above give them.',
     '2. List the exact tools for this job' + (vehicle ? ' on this vehicle' : '') + ', with socket and wrench',
     '   sizes where they apply. Never list generic tools.',
-    '3. Give torque values and specs ONLY when a source above states them for',
-    '   this exact vehicle, or you are confident they are correct for this exact',
-    '   vehicle. If a torque or spec cannot be verified, write ONLY the words',
-    '   "not on file" and no number at all. Never write a torque value with "not on',
-    '   file" next to it, and never write a number followed by "(not on file)".',
-    '   Never guess or invent a torque, bolt size, or spec.',
+    '3. Torque values: when a source above states a torque specification for',
+    '   a fastener or part named in a step, include that value in that step,',
+    '   copied exactly as the source states it — the value and the units as',
+    '   given (ft-lb, Nm, in-lb), with no unit conversion and no rounding.',
+    '   Include a tightening sequence or a torque-plus-angle note in a step',
+    '   only when a source above states it. NEVER state a torque value that',
+    '   does not appear in the sources above — no estimating, no typical',
+    '   values, and nothing from general knowledge. If the sources state no',
+    '   torque for a fastener, write ONLY the words "not on file" and no',
+    '   number at all. Never write a torque value with "not on file" next to',
+    '   it, and never write a number followed by "(not on file)". Never guess',
+    '   or invent a torque, bolt size, or spec.',
     '4. Note safety warnings that matter for this job (battery, hot parts, fuel,',
     '   lifting the vehicle) briefly.',
     '5. If this is a test or diagnosis procedure, lead with the standard test',

@@ -195,9 +195,15 @@ Response:
 }
 ```
 
-The prompt tells the AI to give torque values only when it is confident
-they are right for that exact vehicle, and to write **"not on file"**
-instead of guessing. It must never invent a torque, bolt size, or spec.
+The prompt tells the AI to include a torque value in a step when the
+web research behind the guide states one for that fastener or part,
+copied exactly as the source states it — value and units as given, no
+unit conversion, no rounding — including a tightening sequence or
+torque-plus-angle note only when the research states it. It must never
+state a torque value the research does not give — no estimating, no
+typical values, nothing from general knowledge — and writes
+**"not on file"** instead. It must never invent a torque, bolt size,
+or spec.
 
 ### POST /api/photo-id
 
@@ -322,6 +328,59 @@ and gpt-4o writes strictly from the returned titles and snippets.
 - Not counted against plan caps. Finished answers are cached in
   memory keyed by code+vehicle for 24 hours, so repeat lookups burn
   no further Serper/OpenAI credits.
+
+### POST /api/torque-specs
+
+The Torque Specs tab in the search results: the torque values for
+the job the user just searched, found "the Google way" (no licensed
+data). Serper is queried with the bare words a person types
+(`"<year> <make> <model> <job> torque specs"` and `"<year> <make>
+<model> <job> torque specifications"`, vehicle words omitted when
+empty, engine/trim never included) and gpt-4o extracts ONLY the
+torque specifications the returned titles and snippets actually
+state — each fastener or item, its value with the units the source
+gives, and any tightening sequence or torque-plus-angle note the
+source states. Every spec is attributed to one numbered research
+result, and the server maps that number back to the result's real
+title and URL, so a spec never carries an invented source.
+
+```json
+{
+  "year": 2010,
+  "make": "Toyota",
+  "model": "Corolla",
+  "job": "front brake pads replacement"
+}
+```
+
+`job` is required; `year`, `make`, and `model` may be empty.
+Response:
+
+```json
+{
+  "ok": true,
+  "intro": "Torque specs found for your 2010 Toyota Corolla front brake job.",
+  "specs": [
+    {
+      "item": "Caliper bracket bolts",
+      "spec": "79 ft-lb (107 Nm)",
+      "sourceTitle": "...",
+      "sourceUrl": "https://..."
+    }
+  ]
+}
+```
+
+- Values are copied as the sources state them — never invented,
+  converted, or rounded. Repair costs and prices never appear.
+- When the research states no torque values, the response is a
+  successful empty result: `{"ok": true, "intro": "", "specs": []}`.
+- On failure the response is `{"ok": false}` with a suitable status
+  (`400` bad input, `502` research/writing failed, `503` a key is
+  not set).
+- The endpoint itself does no plan counting (the app applies its
+  shared Step-by-Step/Tools allowance before calling). Finished
+  answers are cached in memory keyed by vehicle+job for 24 hours.
 
 ### Errors
 
